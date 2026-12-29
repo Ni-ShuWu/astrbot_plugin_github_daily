@@ -62,7 +62,7 @@
   },
   "allow_public_query": {
     "type": "bool",
-    "description": "允许非管理员使用 list、check、detail 和 repo 查询贡献状态",
+    "description": "允许非管理员使用 list、check、status、detail、repo 和 repos 查询贡献状态",
     "default": true
   },
   "allowed_group_ids": {
@@ -98,15 +98,15 @@
   "conclusion_coding_sentences": {
     "type": "dict",
     "description": "正在写代码状态的结论语句；字典值应为字符串",
-    "hint": "default 键用于关闭轮换时的固定文案；开启轮换后会从全部有效语句中抽取。可自由增删条目，留空时回退到内置文案。",
+    "hint": "关闭轮换时使用 default。可用 {repository} 和 {language} 引用最近提交的仓库及主语言。缺少所需信息时，轮换会跳过该句，固定模式会使用通用文案。",
     "items": {},
     "default": {
       "default": "不是摸鱼，正在写代码。",
       "sentence_02": "提交记录摆在这，摸鱼指控不成立。",
       "sentence_03": "编译通过，警告暂时还没升级成错误。",
       "sentence_04": "gcc 这次没骂人，说明括号至少是配平的。",
-      "sentence_05": "正在写 Rust，borrow checker 还在审他。",
-      "sentence_06": "这门语言他写得很顺，因为它就是 Python。",
+      "sentence_05": "最近给 {repository} 交了代码，仓库主语言是 {language}。",
+      "sentence_06": "{language} 项目 {repository} 收到了新提交，摸鱼指控撤销。",
       "sentence_07": "已 push，CI 正在绿。",
       "sentence_08": "upstream 又多了一个 commit，开源界因此前进了一毫米。",
       "sentence_09": "哼…居然真的在写代码，杂鱼偶尔也会认真一次嘛。",
@@ -118,8 +118,8 @@
       "sentence_15": "代码行数在涨，发际线暂时稳定。",
       "sentence_16": "编译器一路绿灯，难得和谐的一天。",
       "sentence_17": "警告是有的，但都是他自己看得懂的那种。",
-      "sentence_18": "语言不重要，重要的是今天真的写了。",
-      "sentence_19": "写的什么语言暂且保密，反正能跑。",
+      "sentence_18": "今天给 {language} 项目交了代码，键盘没白敲。",
+      "sentence_19": "{repository} 的主语言是 {language}，这次的提交有据可查。",
       "sentence_20": "仓库又往前滚了一格，世界线轻微变动。",
       "sentence_21": "这颗 commit 已经飞向远端，追不回来了。",
       "sentence_22": "难得勤快一次，已截图存档。",
@@ -130,15 +130,15 @@
   "conclusion_active_sentences": {
     "type": "dict",
     "description": "有 GitHub 活动但无法确认状态的结论语句；字典值应为字符串",
-    "hint": "default 键用于关闭轮换时的固定文案；开启轮换后会从全部有效语句中抽取。可自由增删条目，留空时回退到内置文案。",
+    "hint": "关闭轮换时使用 default。可用 {repository} 和 {language} 引用最近提交的仓库及主语言。缺少所需信息时，轮换会跳过该句，固定模式会使用通用文案。",
     "items": {},
     "default": {
       "default": "有 GitHub 活动，但暂时不能确认在写代码。",
       "sentence_02": "有公开活动，但看不出是不是在写代码。",
       "sentence_03": "编译中，暂无输出，也可能只是卡在 make 上。",
       "sentence_04": "报了个 warning，还没到 error，先当作在写。",
-      "sentence_05": "像 JS：说做了点什么，但没人看得出做了什么。",
-      "sentence_06": "像 Perl：写完之后作者自己也看不懂了。",
+      "sentence_05": "说做了点什么，但没人看得出做了什么。",
+      "sentence_06": "活动记录有了，代码还在捉迷藏。",
       "sentence_07": "有 diff，但 diff 全在 README 里。",
       "sentence_08": "提交是提交了，提交的是 .gitignore。",
       "sentence_09": "有动静哦～不过只是点了下 Star 吧，杂鱼♡",
@@ -149,7 +149,7 @@
       "sentence_14": "人是活的，代码状态待确认。",
       "sentence_15": "至少在 GitHub 上露了个脸。",
       "sentence_16": "动了，但没完全动。",
-      "sentence_17": "像 TypeScript 的 any：说是什么都行。",
+      "sentence_17": "提交记录还没现身，先给个出勤分。",
       "sentence_18": "编译器表示：没收到活，不予置评。",
       "sentence_19": "star 点得飞起，代码纹丝不动。",
       "sentence_20": "给别人的仓库很热心，自己的仓库很冷静。",
@@ -162,7 +162,7 @@
   "conclusion_idle_sentences": {
     "type": "dict",
     "description": "最近没有检测到公开活动状态的结论语句；字典值应为字符串",
-    "hint": "default 键用于关闭轮换时的固定文案；开启轮换后会从全部有效语句中抽取。可自由增删条目，留空时回退到内置文案。",
+    "hint": "关闭轮换时使用 default。可用 {repository} 和 {language} 引用最近提交的仓库及主语言。缺少所需信息时，轮换会跳过该句，固定模式会使用通用文案。",
     "items": {},
     "default": {
       "default": "最近没有检测到公开活动，疑似摸鱼。",

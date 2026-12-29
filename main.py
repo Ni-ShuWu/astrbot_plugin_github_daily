@@ -30,11 +30,17 @@ ACTION_ALIASES = {
     "c": "check",
     "s": "status",
     "r": "repo",
+    "rs": "repos",
     "d": "detail",
     "h": "help",
 }
 SELF_MANAGED_ACTIONS = frozenset({"add", "remove"})
-PUBLIC_QUERY_ACTIONS = frozenset({"check", "status", "list", "repo", "detail"})
+PUBLIC_QUERY_ACTIONS = frozenset({"check", "status", "list", "repo", "repos", "detail"})
+
+REPOS_USAGE = (
+    "用法：/ghw repos <GitHub用户名或昵称> [页码]，"
+    "也可以引用 GitHub 播报后发送 /ghw repos。"
+)
 
 DETAIL_USAGE = (
     "用法：/github_watch detail <GitHub用户名> [条数]，"
@@ -150,7 +156,7 @@ class GithubDailyPlugin(Star):
 
     @filter.command("github_watch", alias={"ghw"})
     async def github_watch(self, event: AstrMessageEvent, action: str = "help", target: str = "", extra: str = ""):
-        """管理 GitHub 监督：add/remove/list/check/repo/detail/status/help。"""
+        """管理 GitHub 监督：add/remove/list/check/repo/repos/detail/status/help。"""
         group_id = str(event.get_group_id() or "").strip()
         if not self._config.is_group_allowed(group_id):
             yield event.plain_result("当前群聊不在 GitHub 监督白名单内。")
@@ -210,19 +216,24 @@ class GithubDailyPlugin(Star):
                 targets = [target] if target else [item.username for item in accounts]
                 results = [await self._service.check_account(scope, item) for item in targets]
                 yield event.plain_result("\n\n".join(self._service.format_result(item) for item in results))
-            elif action == "detail":
-                tokens = [item for item in (target, extra) if item]
-                username = next((item for item in tokens if not item.isdigit()), "")
-                limit = next(
-                    (int(item) for item in tokens if item.isdigit()),
-                    self._config.detail_default_entries,
-                )
+            elif action in {"detail", "repos"}:
+                username = target
+                if action == "detail":
+                    tokens = [item for item in (target, extra) if item]
+                    username = next((item for item in tokens if not item.isdigit()), "")
+                    limit = next(
+                        (int(item) for item in tokens if item.isdigit()),
+                        self._config.detail_default_entries,
+                    )
+                elif extra and (not extra.isdecimal() or int(extra) < 1):
+                    yield event.plain_result(REPOS_USAGE)
+                    return
                 accounts = await self._service.list_accounts(scope)
                 if not username:
                     # No explicit name: fall back to the quoted announcement.
                     username = self._service.username_from_text(_quoted_text(event), accounts)
                 if not username:
-                    yield event.plain_result(DETAIL_USAGE)
+                    yield event.plain_result(REPOS_USAGE if action == "repos" else DETAIL_USAGE)
                     return
                 account = next(
                     (item for item in accounts if item.username.lower() == username.lower()),
@@ -233,6 +244,10 @@ class GithubDailyPlugin(Star):
                 if account is not None:
                     username = account.username
                 label = account.label if account is not None else username
+                if action == "repos":
+                    report = await self._service.build_user_repos(username, label, int(extra or 1))
+                    yield event.plain_result(report)
+                    return
                 limit = max(1, min(limit, self._config.detail_max_entries))
                 activities, stale = await self._service.fetch_activities(username, detail_limit=limit)
                 if not activities:
@@ -335,7 +350,7 @@ class GithubDailyPlugin(Star):
         """Explain why a non-admin action was refused."""
         if action in {"add", "remove"}:
             return "当前配置不允许自助绑定 GitHub 账户，请联系管理员操作。"
-        if action in {"check", "status", "repo", "detail"}:
+        if action in PUBLIC_QUERY_ACTIONS - {"list"}:
             return "当前配置仅允许管理员查询 GitHub 状态。"
         if action == "list":
             return "当前配置仅允许管理员查看监督列表。"
@@ -352,6 +367,7 @@ class GithubDailyPlugin(Star):
             "/github_watch check/status/c/s [用户名] - 检查贡献状态",
             "/github_watch detail/d <用户名> [条数] - 查看指定用户最新活动的详情（默认 1 条，合并转发）",
             "/github_watch repo/r <owner/repo> - 查看绑定成员在该仓库的贡献",
+            "/github_watch repos/rs <用户名或昵称> [页码] - 查看该用户提交过的仓库及贡献",
             "/github_watch help/h - 查看帮助",
-            "引用一条播报消息后发送 /github_watch detail [条数] 也可以查看该账户的活动详情。",
+            "引用一条播报消息后可发送 /ghw detail [条数] 查看活动详情，或发送 /ghw repos 查看仓库贡献。",
         ])

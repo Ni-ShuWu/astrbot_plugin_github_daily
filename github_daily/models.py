@@ -245,6 +245,8 @@ class AccountCheckResult:
     status: str
     error: str | None = None
     stale: bool = False
+    submission_repository: str | None = None
+    primary_language: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible representation."""
@@ -257,6 +259,8 @@ class AccountCheckResult:
             "status": self.status,
             "error": self.error,
             "stale": self.stale,
+            "submission_repository": self.submission_repository,
+            "primary_language": self.primary_language,
         }
 
     @classmethod
@@ -274,6 +278,8 @@ class AccountCheckResult:
             status=str(data["status"]),
             error=data.get("error"),
             stale=bool(data.get("stale", False)),
+            submission_repository=data.get("submission_repository"),
+            primary_language=data.get("primary_language"),
         )
 
 

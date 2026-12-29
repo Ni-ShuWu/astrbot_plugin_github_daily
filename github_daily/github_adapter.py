@@ -74,6 +74,27 @@ class GitHubAdapter:
                 await asyncio.sleep(2**attempt)
         raise GitHubApiError("GitHub request failed after retries")
 
+    async def _repository_data(self, path: str) -> dict[str, Any]:
+        """Read optional metadata without letting a failed lookup break a report."""
+        if self.rate_limit.wait_seconds() > 0:
+            return {}
+        try:
+            async with httpx.AsyncClient(timeout=self._timeout, headers=self._headers()) as client:
+                response = await client.get(f"{self.BASE_URL}/repos/{path}")
+            self.rate_limit.observe(response.headers)
+            if response.status_code == 200:
+                payload = response.json()
+                if isinstance(payload, dict) and not payload.get("private"):
+                    return payload
+        except (httpx.RequestError, ValueError):
+            pass
+        return {}
+
+    async def fetch_repository_language(self, repository: str) -> str | None:
+        """Return GitHub's primary language for this public repository."""
+        payload = await self._repository_data(repository)
+        return self._clean_text(payload.get("language"), 100) or None
+
     async def fetch_push_commit_count(self, repository: str, before: str, head: str) -> int | None:
         """Fetch the commit count between a push's before and head commits.
 
@@ -82,20 +103,9 @@ class GitHubAdapter:
         """
         if not repository or not before or not head or set(before) == {"0"}:
             return None
-        if self.rate_limit.wait_seconds() > 0:
-            return None
-        url = f"{self.BASE_URL}/repos/{repository}/compare/{before}...{head}"
-        try:
-            async with httpx.AsyncClient(timeout=self._timeout, headers=self._headers()) as client:
-                response = await client.get(url)
-            self.rate_limit.observe(response.headers)
-            if response.status_code != 200:
-                return None
-            payload = response.json()
-            ahead_by = payload.get("ahead_by") if isinstance(payload, dict) else None
-            return ahead_by if isinstance(ahead_by, int) and ahead_by >= 0 else None
-        except (httpx.RequestError, ValueError):
-            return None
+        payload = await self._repository_data(f"{repository}/compare/{before}...{head}")
+        ahead_by = payload.get("ahead_by")
+        return ahead_by if type(ahead_by) is int and ahead_by >= 0 else None
 
     @classmethod
     def _parse_event(cls, item: dict[str, Any]) -> GitHubActivity:
@@ -140,8 +150,9 @@ class GitHubAdapter:
         if event_type == "PushEvent":
             commits = cls._commit_messages(payload)
             size = payload.get("size")
-            if not isinstance(size, int) or size < 0:
-                size = len(commits) if isinstance(payload.get("commits"), list) else None
+            if type(size) is not int or size < 0:
+                raw_commits = payload.get("commits")
+                size = len(raw_commits) if isinstance(raw_commits, list) else None
             detail["ref"] = cls._clean_text(payload.get("ref"), 120) or None
             detail["ref_type"] = "branch"  # PushEvent refs are always branches.
             detail["commits"] = commits

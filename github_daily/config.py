@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import Any
 
-from .conclusions import DEFAULT_CONCLUSIONS, ROTATING_CONCLUSIONS
+from .conclusions import DEFAULT_CONCLUSIONS, LEGACY_SENTENCES, ROTATING_CONCLUSIONS
 
 DEFAULT_CODE_EVENT_TYPES = (
     "PushEvent",
@@ -51,6 +51,7 @@ def _as_conclusion_entries(value: Any, status: str) -> dict[str, str]:
             continue
         normalized_key = key.strip()
         sentence = _normalize_conclusion_sentence(raw_sentence)
+        sentence = LEGACY_SENTENCES.get(sentence, sentence)
         if not normalized_key or not sentence or sentence in seen:
             continue
         entries[normalized_key] = sentence
