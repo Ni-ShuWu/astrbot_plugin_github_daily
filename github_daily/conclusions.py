@@ -27,8 +27,8 @@ ROTATING_CONCLUSIONS: dict[str, tuple[str, ...]] = {
         "提交记录摆在这，摸鱼指控不成立。",
         "编译通过，警告暂时还没升级成错误。",
         "gcc 这次没骂人，说明括号至少是配平的。",
-        "正在写 Rust，borrow checker 还在审他。",
-        "这门语言他写得很顺，因为它就是 Python。",
+        "最近给 {repository} 交了代码，仓库主语言是 {language}。",
+        "{language} 项目 {repository} 收到了新提交，摸鱼指控撤销。",
         "已 push，CI 正在绿。",
         "upstream 又多了一个 commit，开源界因此前进了一毫米。",
         "哼…居然真的在写代码，杂鱼偶尔也会认真一次嘛。",
@@ -40,8 +40,8 @@ ROTATING_CONCLUSIONS: dict[str, tuple[str, ...]] = {
         "代码行数在涨，发际线暂时稳定。",
         "编译器一路绿灯，难得和谐的一天。",
         "警告是有的，但都是他自己看得懂的那种。",
-        "语言不重要，重要的是今天真的写了。",
-        "写的什么语言暂且保密，反正能跑。",
+        "今天给 {language} 项目交了代码，键盘没白敲。",
+        "{repository} 的主语言是 {language}，这次的提交有据可查。",
         "仓库又往前滚了一格，世界线轻微变动。",
         "这颗 commit 已经飞向远端，追不回来了。",
         "难得勤快一次，已截图存档。",
@@ -53,8 +53,8 @@ ROTATING_CONCLUSIONS: dict[str, tuple[str, ...]] = {
         "有公开活动，但看不出是不是在写代码。",
         "编译中，暂无输出，也可能只是卡在 make 上。",
         "报了个 warning，还没到 error，先当作在写。",
-        "像 JS：说做了点什么，但没人看得出做了什么。",
-        "像 Perl：写完之后作者自己也看不懂了。",
+        "说做了点什么，但没人看得出做了什么。",
+        "活动记录有了，代码还在捉迷藏。",
         "有 diff，但 diff 全在 README 里。",
         "提交是提交了，提交的是 .gitignore。",
         "有动静哦～不过只是点了下 Star 吧，杂鱼♡",
@@ -65,7 +65,7 @@ ROTATING_CONCLUSIONS: dict[str, tuple[str, ...]] = {
         "人是活的，代码状态待确认。",
         "至少在 GitHub 上露了个脸。",
         "动了，但没完全动。",
-        "像 TypeScript 的 any：说是什么都行。",
+        "提交记录还没现身，先给个出勤分。",
         "编译器表示：没收到活，不予置评。",
         "star 点得飞起，代码纹丝不动。",
         "给别人的仓库很热心，自己的仓库很冷静。",
@@ -103,6 +103,41 @@ ROTATING_CONCLUSIONS: dict[str, tuple[str, ...]] = {
 }
 
 
+# AstrBot may have persisted the old built-in strings in the user's settings.
+# Only replace exact matches, leaving independently edited sentences intact.
+LEGACY_SENTENCES = {
+    "正在写 Rust，borrow checker 还在审他。": ROTATING_CONCLUSIONS["coding"][4],
+    "这门语言他写得很顺，因为它就是 Python。": ROTATING_CONCLUSIONS["coding"][5],
+    "像 JS：说做了点什么，但没人看得出做了什么。": ROTATING_CONCLUSIONS["active"][4],
+    "像 Perl：写完之后作者自己也看不懂了。": ROTATING_CONCLUSIONS["active"][5],
+    "像 TypeScript 的 any：说是什么都行。": ROTATING_CONCLUSIONS["active"][16],
+    "语言不重要，重要的是今天真的写了。": ROTATING_CONCLUSIONS["coding"][17],
+    "写的什么语言暂且保密，反正能跑。": ROTATING_CONCLUSIONS["coding"][18],
+}
+
+
+def needs_language(sentence: str) -> bool:
+    """The default coding sentence also gets a language suffix when available."""
+    return "{language}" in sentence or sentence == DEFAULT_CONCLUSIONS["coding"]
+
+
+def _can_render(sentence: str, has_repository: bool, has_language: bool) -> bool:
+    return (has_repository or "{repository}" not in sentence) and (
+        has_language or "{language}" not in sentence
+    )
+
+
+def render_conclusion(
+    sentence: str, status: str, repository: str | None, language: str | None
+) -> str:
+    """Substitute only supported placeholders, preserving other literal braces."""
+    if not _can_render(sentence, bool(repository), bool(language)):
+        return DEFAULT_CONCLUSIONS.get(status, DEFAULT_CONCLUSIONS["idle"])
+    if repository and language and sentence == DEFAULT_CONCLUSIONS["coding"]:
+        sentence += "最近提交的仓库 {repository} 以 {language} 为主。"
+    return sentence.replace("{repository}", repository or "").replace("{language}", language or "")
+
+
 class ConclusionPicker:
     """Draw rotating conclusions from a shuffle bag.
 
@@ -120,29 +155,32 @@ class ConclusionPicker:
         """Initialize the picker, optionally with custom pools or randomness."""
         self._pools = ROTATING_CONCLUSIONS if pools is None else pools
         self._rng = random.Random() if rng is None else rng
-        self._bags: dict[str, list[str]] = {}
+        self._bags: dict[tuple[str, tuple[str, ...]], list[str]] = {}
         self._last: dict[str, str] = {}
 
-    def pick(self, status: str) -> str:
+    def pick(self, status: str, *, has_repository: bool = True, has_language: bool = True) -> str:
         """Return the next conclusion for ``status``.
 
         Unknown statuses and empty pools fall back to the fixed conclusion, so a
         caller never ends up without a sentence to print.
         """
-        pool = tuple(self._pools.get(status) or ())
+        pool = tuple(
+            sentence
+            for sentence in self._pools.get(status, ())
+            if _can_render(sentence, has_repository, has_language)
+        )
         if not pool:
             return DEFAULT_CONCLUSIONS.get(status, DEFAULT_CONCLUSIONS["idle"])
-        bag = self._bags.get(status)
+        key = (status, pool)
+        bag = self._bags.get(key)
         if not bag:
             bag = list(pool)
             self._rng.shuffle(bag)
-            previous = self._last.get(status)
-            # ``pick`` draws from the end, so a fresh bag must not end with the
-            # sentence the previous draw already used.
-            if previous is not None and len(bag) > 1 and bag[-1] == previous:
-                index = self._rng.randrange(len(bag) - 1)
-                bag[-1], bag[index] = bag[index], bag[-1]
-            self._bags[status] = bag
+            self._bags[key] = bag
+        # Avoid an immediate repeat even when switching between eligible pools.
+        if len(bag) > 1 and bag[-1] == self._last.get(status):
+            index = self._rng.randrange(len(bag) - 1)
+            bag[-1], bag[index] = bag[index], bag[-1]
         chosen = bag.pop()
         self._last[status] = chosen
         return chosen

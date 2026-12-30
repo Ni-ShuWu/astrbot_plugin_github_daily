@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .errors import InvalidRepositoryError
@@ -43,13 +43,13 @@ class RepositoryRef:
         return f"{self.owner}/{self.name}"
 
     @classmethod
-    def parse(cls, value: str) -> "RepositoryRef":
+    def parse(cls, value: str) -> RepositoryRef:
         """Parse ``owner/name``, a github.com URL or an SSH remote into a reference."""
         text = str(value or "").strip()
         host = ""
         if text.startswith("git@"):
             host, _, path = text.partition(":")
-            host = host[len("git@"):]
+            host = host[len("git@") :]
         elif "://" in text:
             host, _, path = text.split("://", 1)[1].partition("/")
             host = host.split("@")[-1]  # Drop credentials such as user:token@.
@@ -59,8 +59,7 @@ class RepositoryRef:
             host, _, path = path.partition("/")
         if host and host.lower() != "github.com":
             raise InvalidRepositoryError("目前只支持 github.com 上的仓库")
-        if path.endswith(".git"):
-            path = path[: -len(".git")]
+        path = path.removesuffix(".git")
         segments = [part for part in path.strip("/").split("/") if part]
         if host:
             segments = segments[:2]  # A pasted URL may carry a /tree/main suffix.
@@ -78,6 +77,46 @@ class RepositoryRef:
 
 
 @dataclass(slots=True, frozen=True)
+class Subscription:
+    """One group's fixed half-hour schedule for a bound account."""
+
+    INTERVAL = timedelta(minutes=30)
+    ROUNDS = 24
+
+    origin: str
+    started_at: datetime
+    last_round: int = 0
+
+    @property
+    def expires_at(self) -> datetime:
+        return self.started_at + self.ROUNDS * self.INTERVAL
+
+    @property
+    def next_at(self) -> datetime:
+        return self.started_at + (self.last_round + 1) * self.INTERVAL
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "origin": self.origin,
+            "started_at": _format_datetime(self.started_at),
+            "last_round": self.last_round,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Subscription | None:
+        if not isinstance(data, dict) or not data.get("origin"):
+            return None
+        try:
+            started = _parse_datetime(data.get("started_at"))
+            last = int(data.get("last_round", 0))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if started is None or not 0 <= last <= cls.ROUNDS:
+            return None
+        return cls(str(data["origin"]), started, last)
+
+
+@dataclass(slots=True, frozen=True)
 class WatchedAccount:
     """A GitHub account monitored in one chat scope."""
 
@@ -85,6 +124,7 @@ class WatchedAccount:
     display_name: str | None = None
     added_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     owner_id: str | None = None
+    subscription: Subscription | None = None
 
     @property
     def label(self) -> str:
@@ -102,16 +142,18 @@ class WatchedAccount:
             "display_name": self.display_name,
             "added_at": _format_datetime(self.added_at),
             "owner_id": self.owner_id,
+            **({"subscription": self.subscription.to_dict()} if self.subscription else {}),
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "WatchedAccount":
+    def from_dict(cls, data: dict[str, Any]) -> WatchedAccount:
         """Build an account from persisted JSON data."""
         return cls(
             username=str(data["username"]),
             display_name=data.get("display_name"),
             added_at=_parse_datetime(data.get("added_at")) or datetime.now(timezone.utc),
             owner_id=str(data["owner_id"]) if data.get("owner_id") else None,
+            subscription=Subscription.from_dict(data.get("subscription")),
         )
 
 
@@ -165,7 +207,7 @@ class GitHubActivity:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "GitHubActivity":
+    def from_dict(cls, data: dict[str, Any]) -> GitHubActivity:
         """Build an activity from persisted JSON data."""
         created_at = _parse_datetime(data.get("created_at"))
         if created_at is None:
@@ -182,9 +224,7 @@ class GitHubActivity:
             ref=data.get("ref"),
             ref_type=data.get("ref_type"),
             commit_count=(
-                int(data["commit_count"])
-                if data.get("commit_count") is not None
-                else None
+                int(data["commit_count"]) if data.get("commit_count") is not None else None
             ),
             before=data.get("before"),
             head=data.get("head"),
@@ -216,14 +256,16 @@ class ActivitySummary:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ActivitySummary":
+    def from_dict(cls, data: dict[str, Any]) -> ActivitySummary:
         """Build a summary from persisted JSON data."""
         latest = data.get("latest_activity")
         return cls(
             total_count=int(data.get("total_count", 0)),
             code_count=int(data.get("code_count", 0)),
             ordinary_count=int(data.get("ordinary_count", 0)),
-            event_counts={str(key): int(value) for key, value in data.get("event_counts", {}).items()},
+            event_counts={
+                str(key): int(value) for key, value in data.get("event_counts", {}).items()
+            },
             latest_activity=GitHubActivity.from_dict(latest) if latest else None,
         )
 
@@ -245,6 +287,8 @@ class AccountCheckResult:
     status: str
     error: str | None = None
     stale: bool = False
+    submission_repository: str | None = None
+    primary_language: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Return a JSON-compatible representation."""
@@ -257,10 +301,12 @@ class AccountCheckResult:
             "status": self.status,
             "error": self.error,
             "stale": self.stale,
+            "submission_repository": self.submission_repository,
+            "primary_language": self.primary_language,
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AccountCheckResult":
+    def from_dict(cls, data: dict[str, Any]) -> AccountCheckResult:
         """Build a result from persisted JSON data."""
         checked_at = _parse_datetime(data.get("checked_at"))
         if checked_at is None:
@@ -274,6 +320,8 @@ class AccountCheckResult:
             status=str(data["status"]),
             error=data.get("error"),
             stale=bool(data.get("stale", False)),
+            submission_repository=data.get("submission_repository"),
+            primary_language=data.get("primary_language"),
         )
 
 
@@ -294,7 +342,7 @@ class WatchState:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "WatchState":
+    def from_dict(cls, data: dict[str, Any]) -> WatchState:
         """Build state from persisted JSON data."""
         return cls(
             status=str(data["status"]),

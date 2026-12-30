@@ -6,23 +6,42 @@ import asyncio
 import hashlib
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import replace
-from datetime import datetime, timezone
-from typing import Any, Awaitable, Callable, Iterable, Sequence
+from datetime import datetime, timedelta, timezone
+from functools import wraps
+from typing import Any
+from weakref import WeakValueDictionary
 
 from astrbot.api import logger
 
 from .cache import ActivityCache
-from .classifier import classify_summary, filter_by_repository, summarize_activities
-from .conclusions import DEFAULT_CONCLUSIONS, ConclusionPicker
+from .classifier import (
+    classify_summary,
+    filter_by_repository,
+    submitted_repositories,
+    summarize_activities,
+)
+from .conclusions import (
+    DEFAULT_CONCLUSIONS,
+    ConclusionPicker,
+    needs_language,
+    render_conclusion,
+)
 from .config import PluginConfig
-from .errors import AccountNotFoundError, GitHubApiError, InvalidAccountError, PermissionDeniedError
+from .errors import (
+    AccountNotFoundError,
+    GitHubApiError,
+    InvalidAccountError,
+    PermissionDeniedError,
+)
 from .github_adapter import GitHubAdapter
 from .models import (
     AccountCheckResult,
     GitHubActivity,
     RepoContributionReport,
     RepositoryRef,
+    Subscription,
     WatchedAccount,
     WatchState,
 )
@@ -35,6 +54,7 @@ PersistSaver = Callable[[PluginData], Awaitable[None]]
 #: Stop requesting when GitHub reports this few units left, so a burst can still
 #: report the real reason instead of tripping over an empty budget.
 RATE_LIMIT_RESERVE = 0
+REPOS_PER_PAGE = 10
 
 #: Human-readable names for the event types rendered by ``detail``.
 DETAIL_EVENT_LABELS = {
@@ -114,6 +134,17 @@ def _unbind_denied_text(account: WatchedAccount) -> str:
     return f"{account.label} 是旧版本创建的绑定，没有归属者，只能由管理员解绑。"
 
 
+def _serialized_write(method):
+    """Serialize read-modify-write operations on the shared watch_data KV value."""
+
+    @wraps(method)
+    async def locked(self, *args, **kwargs):
+        async with self._data_lock:
+            return await method(self, *args, **kwargs)
+
+    return locked
+
+
 class ContributionService:
     """Coordinate persistence, GitHub access, caching and classification."""
 
@@ -124,8 +155,15 @@ class ContributionService:
         self.config = config
         self._loader = loader
         self._saver = saver
-        self._adapter = GitHubAdapter(config.github_token, config.request_timeout_seconds, config.max_retries)
-        self._cache: ActivityCache = ActivityCache(config.cache_ttl_seconds, config.request_cooldown_seconds)
+        self._data_lock = asyncio.Lock()
+        self._adapter = GitHubAdapter(
+            config.github_token, config.request_timeout_seconds, config.max_retries
+        )
+        self._cache: ActivityCache = ActivityCache(
+            config.cache_ttl_seconds, config.request_cooldown_seconds
+        )
+        self._languages = ActivityCache[str](config.cache_ttl_seconds, 0)
+        self._language_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # The status-specific pools come from plugin settings. Each plugin reload
         # starts a fresh shuffle bag for the newly saved configuration.
         self._conclusions = ConclusionPicker(
@@ -138,6 +176,7 @@ class ContributionService:
         # Remember which exhausted window was already logged, to avoid spam.
         self._budget_warning_reset: datetime | None = None
 
+    @_serialized_write
     async def add_account(
         self,
         scope: str,
@@ -152,9 +191,7 @@ class ContributionService:
         A binding belongs to whoever created it. Non-admins can only rebind an
         account they already own; admins may manage any binding.
         """
-        normalized = username.strip()
-        if not self.USERNAME_PATTERN.fullmatch(normalized):
-            raise InvalidAccountError("GitHub 用户名格式无效")
+        normalized = self._validate_username(username)
         data = await self._loader()
         accounts = [WatchedAccount.from_dict(item) for item in data.get(scope, [])]
         existing = next(
@@ -166,13 +203,15 @@ class ContributionService:
         if existing is None and len(accounts) >= self.config.max_accounts_per_scope:
             raise InvalidAccountError("该群绑定账户已达上限")
         cleaned_name = "".join(
-            char for char in (display_name or "").strip()
+            char
+            for char in (display_name or "").strip()
             if not unicodedata.category(char).startswith("C")
         )[:64]
         account = WatchedAccount(
             username=normalized,
             display_name=cleaned_name or None,
             owner_id=owner_id,
+            subscription=existing.subscription if existing else None,
         )
         accounts = [item for item in accounts if item.username.lower() != normalized.lower()]
         accounts.append(account)
@@ -180,6 +219,7 @@ class ContributionService:
         await self._saver(data)
         return account
 
+    @_serialized_write
     async def remove_account(
         self,
         scope: str,
@@ -212,6 +252,108 @@ class ContributionService:
         data = await self._loader()
         return [WatchedAccount.from_dict(item) for item in data.get(scope, [])]
 
+    @_serialized_write
+    async def set_subscription(
+        self, scope: str, origin: str, target: str, enabled: bool, *, now: datetime | None = None
+    ) -> str:
+        """Start or cancel one account's subscription, or all current bindings."""
+        if not self.config.is_group_allowed(scope) or not origin:
+            raise PermissionDeniedError("订阅需要在白名单群内操作。")
+        data = await self._loader()
+        accounts = [WatchedAccount.from_dict(item) for item in data.get(scope, [])]
+        if not accounts:
+            raise AccountNotFoundError("当前群没有配置监督账户。")
+        target = target.strip()
+        selected = accounts
+        if target:
+            selected = [a for a in accounts if a.username.lower() == target.lower()]
+            if not selected:
+                selected = [a for a in accounts if a.label == target]
+            if not selected:
+                raise AccountNotFoundError(
+                    "只能订阅本群已绑定的 GitHub 账户，请先用 /ghw list 查看。"
+                )
+            if len(selected) > 1:
+                raise InvalidAccountError("昵称重复，请指定 GitHub 用户名。")
+
+        current = now or datetime.now(timezone.utc)
+        schedule = Subscription(origin, current)
+        changed = 0
+        for index, account in enumerate(accounts):
+            if target and account != selected[0]:
+                continue
+            existing = account.subscription
+            if enabled and existing and existing.expires_at > current:
+                continue
+            if not enabled and not existing:
+                continue
+            accounts[index] = replace(account, subscription=schedule if enabled else None)
+            changed += 1
+        if changed:
+            data[scope] = [account.to_dict() for account in accounts]
+            await self._saver(data)
+        if not enabled:
+            return f"已取消 {changed} 个账户的订阅。" if changed else "所选账户没有进行中的订阅。"
+        if not changed:
+            return "所选账户已在订阅中，到期时间不变。发送 /ghw list 查看。"
+        subject = f"@{selected[0].username}" if target else f"{changed} 个账户"
+        return (
+            f"已订阅 {subject}，持续 12 小时，每 30 分钟向本群推送一次。\n"
+            f"首次推送：{self._format_local(schedule.next_at)}\n"
+            f"自动结束：{self._format_local(schedule.expires_at)}"
+        )
+
+    @_serialized_write
+    async def claim_subscriptions(
+        self, now: datetime, *, running: bool = False
+    ) -> tuple[dict[tuple[str, str], list[WatchedAccount]], datetime | None]:
+        """Claim at most the latest due round per binding before doing any network I/O."""
+        data = await self._loader()
+        due: dict[tuple[str, str], list[WatchedAccount]] = {}
+        next_at = None
+        changed = False
+        for scope, rows in data.items():
+            if scope.startswith("_") or not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or "subscription" not in row:
+                    continue
+                sub = Subscription.from_dict(row["subscription"])
+                # Only a running timer may wake slightly late for round 24.
+                # A restart must never revive a subscription past its deadline.
+                if (
+                    not sub
+                    or not self.config.is_group_allowed(scope)
+                    or sub.last_round >= sub.ROUNDS
+                    or now > sub.expires_at + (timedelta(minutes=1) if running else timedelta())
+                ):
+                    row.pop("subscription")
+                    changed = True
+                    continue
+                if now >= sub.next_at:
+                    number = (now - sub.started_at) // sub.INTERVAL
+                    sub = replace(sub, last_round=number)
+                    row["subscription"] = sub.to_dict()
+                    changed = True
+                    due.setdefault((scope, sub.origin), []).append(WatchedAccount.from_dict(row))
+                if sub.last_round < sub.ROUNDS and (next_at is None or sub.next_at < next_at):
+                    next_at = sub.next_at
+        if changed:
+            await self._saver(data)
+        return due, next_at
+
+    def format_account_list(self, accounts: Sequence[WatchedAccount]) -> str:
+        """Show active subscriptions alongside their existing bindings."""
+        lines = ["当前监督账户："]
+        now = datetime.now(timezone.utc)
+        for account in accounts:
+            line = f"- {account.label} (@{account.username})"
+            sub = account.subscription
+            if sub and sub.expires_at > now:
+                line += f" · 订阅至 {self._format_local(sub.expires_at)}"
+            lines.append(line)
+        return "\n".join(lines)
+
     async def find_account(self, scope: str, username: str) -> WatchedAccount | None:
         """Return the watched account matching a username, ignoring case."""
         target = str(username or "").strip().lower()
@@ -221,6 +363,13 @@ class ContributionService:
             if account.username.lower() == target:
                 return account
         return None
+
+    @classmethod
+    def _validate_username(cls, username: str) -> str:
+        normalized = str(username or "").strip()
+        if not cls.USERNAME_PATTERN.fullmatch(normalized):
+            raise InvalidAccountError("GitHub 用户名格式无效")
+        return normalized
 
     async def fetch_activities(
         self,
@@ -237,14 +386,14 @@ class ContributionService:
         The boolean is ``True`` when the events came from the stale cache
         because GitHub could not be queried, so callers can say so.
         """
-        normalized = str(username or "").strip()
-        if not self.USERNAME_PATTERN.fullmatch(normalized):
-            raise InvalidAccountError("GitHub 用户名格式无效")
+        normalized = self._validate_username(username)
         activities, stale = await self._get_events(normalized)
         activities = sorted(activities, key=lambda item: item.created_at, reverse=True)
         if not stale:
             limit = max(1, detail_limit)
-            activities = await self._resolve_push_commit_counts(activities[:limit]) + activities[limit:]
+            activities = (
+                await self._resolve_push_commit_counts(activities[:limit]) + activities[limit:]
+            )
             self._cache.update(normalized.lower(), activities)
         return activities, stale
 
@@ -266,6 +415,94 @@ class ContributionService:
             resolved.append(replace(activity, commit_count=count))
         return resolved
 
+    async def _repository_language(self, repository: str | None, stale: bool) -> str | None:
+        """Share metadata lookups across accounts and cache missing languages too."""
+        if not repository:
+            return None
+        key = repository.lower()
+        async with self._language_locks.setdefault(key, asyncio.Lock()):
+            cached = self._languages.get(key)
+            if cached is not None:
+                return cached or None
+            if stale or self._budget_is_spent():
+                return None
+            language = await self._adapter.fetch_repository_language(repository)
+            self._languages.set(key, language or "")
+            return language
+
+    async def _resolve_repo_pushes(
+        self, username: str, activities: list[GitHubActivity], selected: list[list[GitHubActivity]]
+    ) -> None:
+        """Fill missing counts on the visible page, with a bounded compare budget."""
+        missing = [
+            event
+            for group in selected
+            for event in group
+            if event.event_type == "PushEvent"
+            and event.commit_count is None
+            and event.before
+            and event.head
+            and set(event.before) != {"0"}
+        ][:REPOS_PER_PAGE]
+        if not missing or self._budget_is_spent():
+            return
+        resolved = await self._resolve_push_commit_counts(missing)
+        updates = dict(zip(missing, resolved))
+        for group in selected:
+            group[:] = [updates.get(event, event) for event in group]
+        if self._cache.get(username.lower()) is activities:
+            self._cache.update(
+                username.lower(), [updates.get(event, event) for event in activities]
+            )
+
+    @staticmethod
+    def _submission_counts(group: list[GitHubActivity]) -> str:
+        """Keep push commit totals distinct from commits inside a pull request."""
+        pushes = [event for event in group if event.event_type == "PushEvent"]
+        detail = f"推送 {len(pushes)} 次"
+        if pushes:
+            known = [event.commit_count for event in pushes if event.commit_count is not None]
+            commits = str(sum(known))
+            if len(known) < len(pushes):
+                commits = f"至少 {sum(known)}（部分未知）" if known else "未知"
+            detail += f"，推送提交数 {commits}"
+        return f"{detail}，发起 PR {len(group) - len(pushes)} 次"
+
+    async def build_user_repos(self, username: str, label: str, page: int = 1) -> str:
+        """Report repositories submitted to by one user, including unbound users."""
+        username = self._validate_username(username)
+        activities, stale = await self._get_events(username)
+        hours = self.config.window_hours
+        groups = submitted_repositories(activities, hours, datetime.now(timezone.utc))
+        pages = max(1, (len(groups) + REPOS_PER_PAGE - 1) // REPOS_PER_PAGE)
+        if not 1 <= page <= pages:
+            raise ValueError(f"页码应在 1 到 {pages} 之间")
+        start = (page - 1) * REPOS_PER_PAGE
+        selected = list(groups.values())[start : start + REPOS_PER_PAGE]
+        lines = [f"{label} (@{username}) 最近 {hours} 小时的公开仓库贡献"]
+        if not groups:
+            lines.append("未发现公开推送或新发起的 PR。")
+        else:
+            lines.append(f"共 {len(groups)} 个仓库，按最近活动排序（第 {page}/{pages} 页）")
+
+        languages = [
+            await self._repository_language(group[0].repository, stale) for group in selected
+        ]
+        if not stale:
+            await self._resolve_repo_pushes(username, activities, selected)
+        for group, language in zip(selected, languages):
+            latest = group[0]
+            lines.append(
+                f"- {latest.repository}（主语言 {language or '未知'}）\n"
+                f"  {self._submission_counts(group)}\n"
+                f"  最近活动 {self._format_local(latest.created_at)}"
+            )
+        if page < pages:
+            lines.append(f"下一页：/ghw repos {username} {page + 1}")
+        if stale:
+            lines.append("数据来源：本地缓存（可能不是最新）。")
+        return "\n".join(lines)
+
     async def check_account(self, scope: str, username: str) -> AccountCheckResult:
         """Check one configured account and persist its latest state."""
         account = await self.find_account(scope, username)
@@ -273,13 +510,40 @@ class ContributionService:
             raise AccountNotFoundError(f"未配置 GitHub 账户：{username}")
         activities, stale = await self._get_events(account.username)
         now = datetime.now(timezone.utc)
-        summary = summarize_activities(activities, window_hours=self.config.window_hours, code_event_types=self.config.code_event_types, now=now)
+        summary = summarize_activities(
+            activities,
+            window_hours=self.config.window_hours,
+            code_event_types=self.config.code_event_types,
+            now=now,
+        )
         is_coding, status = classify_summary(summary)
-        result = AccountCheckResult(account, now, self.config.window_hours, summary, is_coding, status, stale=stale)
+        groups = submitted_repositories(activities, self.config.window_hours, now)
+        latest = next(iter(groups.values()), None)
+        repository = latest[0].repository if latest else None
+        language = None
+        if self.config.random_conclusion:
+            sentences = self.config.conclusion_pool(status) or (DEFAULT_CONCLUSIONS[status],)
+        else:
+            sentences = (self.config.fixed_conclusion(status),)
+        if repository and any(needs_language(text) for text in sentences):
+            language = await self._repository_language(repository, stale)
+        result = AccountCheckResult(
+            account,
+            now,
+            self.config.window_hours,
+            summary,
+            is_coding,
+            status,
+            stale=stale,
+            submission_repository=repository,
+            primary_language=language,
+        )
         await self._save_result(scope, result)
         return result
 
-    async def check_all(self, scope: str) -> tuple[list[AccountCheckResult], list[str]]:
+    async def check_all(
+        self, scope: str, *, skip_subscribed: bool = False
+    ) -> tuple[list[AccountCheckResult], list[str]]:
         """Check every configured account, returning results and failure notes.
 
         One failing account must not stop the remaining accounts from being
@@ -289,6 +553,8 @@ class ContributionService:
         results: list[AccountCheckResult] = []
         failures: list[str] = []
         for account in accounts:
+            if skip_subscribed and account.subscription:
+                continue
             try:
                 results.append(await self.check_account(scope, account.username))
             except Exception as exc:  # noqa: BLE001 - reported to the caller
@@ -328,9 +594,13 @@ class ContributionService:
                 continue
             is_coding, status = classify_summary(summary)
             contributions.append(
-                AccountCheckResult(account, now, self.config.window_hours, summary, is_coding, status, stale=stale),
+                AccountCheckResult(
+                    account, now, self.config.window_hours, summary, is_coding, status, stale=stale
+                ),
             )
-        contributions.sort(key=lambda item: (item.summary.code_count, item.summary.total_count), reverse=True)
+        contributions.sort(
+            key=lambda item: (item.summary.code_count, item.summary.total_count), reverse=True
+        )
         return RepoContributionReport(
             repository=ref,
             checked_at=now,
@@ -340,6 +610,7 @@ class ContributionService:
             failures=tuple(failures),
         )
 
+    @_serialized_write
     async def remember_scope(self, scope: str, umo: str, group_id: str) -> None:
         """Store the session origin so scheduled checks can push messages."""
         data = await self._loader()
@@ -347,7 +618,9 @@ class ContributionService:
         scopes[scope] = {"umo": umo, "group_id": group_id}
         await self._saver(data)
 
-    async def auto_check_targets(self, is_group_allowed: Callable[[str], bool]) -> list[tuple[str, str]]:
+    async def auto_check_targets(
+        self, is_group_allowed: Callable[[str], bool]
+    ) -> list[tuple[str, str]]:
         """Return ``(scope, umo)`` pairs eligible for scheduled announcements."""
         data = await self._loader()
         scopes = data.get("_scopes", {})
@@ -364,6 +637,7 @@ class ContributionService:
                 targets.append((scope, umo))
         return targets
 
+    @_serialized_write
     async def should_announce(self, scope: str, result: AccountCheckResult) -> bool:
         """Decide whether a result should be pushed, honoring the config flags.
 
@@ -377,15 +651,17 @@ class ContributionService:
         previous = WatchState.from_dict(raw_previous) if isinstance(raw_previous, dict) else None
         fingerprint = self._fingerprint(result)
         changed = previous is None or previous.fingerprint != fingerprint
-        within_interval = previous is not None and previous.announced_at is not None and (
-            (result.checked_at - previous.announced_at).total_seconds()
-            < self.config.min_announce_interval_seconds
+        within_interval = (
+            previous is not None
+            and previous.announced_at is not None
+            and (
+                (result.checked_at - previous.announced_at).total_seconds()
+                < self.config.min_announce_interval_seconds
+            )
         )
         if previous is None:
             announce = True
-        elif self.config.announce_only_on_change and not changed:
-            announce = False
-        elif within_interval:
+        elif within_interval or (self.config.announce_only_on_change and not changed):
             announce = False
         else:
             announce = True
@@ -540,10 +816,15 @@ class ContributionService:
     @staticmethod
     def _fingerprint(result: AccountCheckResult) -> str:
         """Hash the parts of a result that make an announcement worthwhile."""
-        latest_id = result.summary.latest_activity.event_id if result.summary.latest_activity else ""
-        source = f"{result.status}:{result.summary.total_count}:{result.summary.code_count}:{latest_id}"
+        latest_id = (
+            result.summary.latest_activity.event_id if result.summary.latest_activity else ""
+        )
+        source = (
+            f"{result.status}:{result.summary.total_count}:{result.summary.code_count}:{latest_id}"
+        )
         return hashlib.sha256(source.encode()).hexdigest()
 
+    @_serialized_write
     async def _save_result(self, scope: str, result: AccountCheckResult) -> None:
         """Persist the latest result without touching announcement state."""
         data = await self._loader()
@@ -551,7 +832,7 @@ class ContributionService:
         results[self._state_key(scope, result)] = result.to_dict()
         await self._saver(data)
 
-    def format_result(self, result: AccountCheckResult) -> str:
+    def format_result(self, result: AccountCheckResult, *, compact: bool = False) -> str:
         """Format a check result as a concise Chinese chat message.
 
         The fixed sentence is configured per status; when ``random_conclusion``
@@ -562,10 +843,21 @@ class ContributionService:
         summary = result.summary
         label = result.account.label
         username = result.account.username
+        language = getattr(result, "primary_language", None)
+        repository = getattr(result, "submission_repository", None)
         if self.config.random_conclusion:
-            conclusion = self._conclusions.pick(result.status)
+            conclusion = self._conclusions.pick(
+                result.status, has_repository=bool(repository), has_language=bool(language)
+            )
         else:
             conclusion = self.config.fixed_conclusion(result.status)
+        conclusion = render_conclusion(conclusion, result.status, repository, language)
+        if compact:
+            source = "（本地缓存）" if result.stale else ""
+            return (
+                f"{label} (@{username}) 最近 {result.window_hours} 小时{source}\n"
+                f"代码活动 {summary.code_count}，普通活动 {summary.ordinary_count}。{conclusion}"
+            )
         lines = [
             f"{label} (@{username}) 最近 {result.window_hours} 小时 GitHub 状态：",
             f"- 活动总数：{summary.total_count}",
@@ -578,7 +870,7 @@ class ContributionService:
             lines.insert(4, f"- 最近活动：{latest.event_type} / {latest.repository or '未知仓库'}")
         if result.stale:
             lines.append("- 数据来源：本地缓存（GitHub 暂时不可用或额度已用尽，可能不是最新）。")
-        lines.append(f"引用本条消息并发送 /github_watch detail 可查看 @{username} 的活动详情。")
+        lines.append("引用本条消息发送 /ghw detail 查看活动详情，或发送 /ghw repos 查看仓库贡献。")
         return "\n".join(lines)
 
     def build_detail(
@@ -605,7 +897,9 @@ class ContributionService:
             "数据来源：GitHub 公开 Events API（仅公开事件，最多可回溯约 90 天）",
         ]
         if stale:
-            header.append("注意：本次使用本地缓存（GitHub 暂时不可用或额度已用尽），内容可能不是最新。")
+            header.append(
+                "注意：本次使用本地缓存（GitHub 暂时不可用或额度已用尽），内容可能不是最新。"
+            )
         quota = self.format_quota()
         if quota:
             header.append(quota)
@@ -641,7 +935,9 @@ class ContributionService:
             ref_type = str(activity.ref_type or "")
             if not ref_type and activity.event_type == "PushEvent":
                 ref_type = "branch"  # Results persisted by older versions.
-            lines.append(f"{DETAIL_REF_TYPE_LABELS.get(ref_type, '引用')}：{self._short_ref(activity.ref)}")
+            lines.append(
+                f"{DETAIL_REF_TYPE_LABELS.get(ref_type, '引用')}：{self._short_ref(activity.ref)}"
+            )
         if activity.event_type == "PushEvent":
             count = str(activity.commit_count) if activity.commit_count is not None else "未知"
             lines.append(f"提交数：{count}")
@@ -683,7 +979,7 @@ class ContributionService:
         text = str(value or "").strip()
         for prefix in ("refs/heads/", "refs/tags/"):
             if text.startswith(prefix):
-                return text[len(prefix):]
+                return text[len(prefix) :]
         return text
 
     @staticmethod
@@ -733,6 +1029,8 @@ class ContributionService:
         if report.failures:
             lines.append(f"- 查询失败：{'；'.join(report.failures)}")
         if any(item.stale for item in report.contributions):
-            lines.append("- 注意：部分数据来自本地缓存（GitHub 暂时不可用或额度已用尽），可能不是最新。")
+            lines.append(
+                "- 注意：部分数据来自本地缓存（GitHub 暂时不可用或额度已用尽），可能不是最新。"
+            )
         lines.append(f"共 {report.member_count} 位绑定成员，{len(report.contributions)} 位有贡献。")
         return "\n".join(lines)
