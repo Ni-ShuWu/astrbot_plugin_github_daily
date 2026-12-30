@@ -7,7 +7,8 @@ import hashlib
 import re
 import unicodedata
 from dataclasses import replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
+from functools import wraps
 from typing import Any, Awaitable, Callable, Iterable, Sequence
 from weakref import WeakValueDictionary
 
@@ -39,6 +40,7 @@ from .models import (
     GitHubActivity,
     RepoContributionReport,
     RepositoryRef,
+    Subscription,
     WatchedAccount,
     WatchState,
 )
@@ -131,6 +133,17 @@ def _unbind_denied_text(account: WatchedAccount) -> str:
     return f"{account.label} 是旧版本创建的绑定，没有归属者，只能由管理员解绑。"
 
 
+def _serialized_write(method):
+    """Serialize read-modify-write operations on the shared watch_data KV value."""
+
+    @wraps(method)
+    async def locked(self, *args, **kwargs):
+        async with self._data_lock:
+            return await method(self, *args, **kwargs)
+
+    return locked
+
+
 class ContributionService:
     """Coordinate persistence, GitHub access, caching and classification."""
 
@@ -141,6 +154,7 @@ class ContributionService:
         self.config = config
         self._loader = loader
         self._saver = saver
+        self._data_lock = asyncio.Lock()
         self._adapter = GitHubAdapter(config.github_token, config.request_timeout_seconds, config.max_retries)
         self._cache: ActivityCache = ActivityCache(config.cache_ttl_seconds, config.request_cooldown_seconds)
         self._languages = ActivityCache[str](config.cache_ttl_seconds, 0)
@@ -157,6 +171,7 @@ class ContributionService:
         # Remember which exhausted window was already logged, to avoid spam.
         self._budget_warning_reset: datetime | None = None
 
+    @_serialized_write
     async def add_account(
         self,
         scope: str,
@@ -190,6 +205,7 @@ class ContributionService:
             username=normalized,
             display_name=cleaned_name or None,
             owner_id=owner_id,
+            subscription=existing.subscription if existing else None,
         )
         accounts = [item for item in accounts if item.username.lower() != normalized.lower()]
         accounts.append(account)
@@ -197,6 +213,7 @@ class ContributionService:
         await self._saver(data)
         return account
 
+    @_serialized_write
     async def remove_account(
         self,
         scope: str,
@@ -228,6 +245,106 @@ class ContributionService:
         """List watched accounts in a chat scope."""
         data = await self._loader()
         return [WatchedAccount.from_dict(item) for item in data.get(scope, [])]
+
+    @_serialized_write
+    async def set_subscription(
+        self, scope: str, origin: str, target: str, enabled: bool, *, now: datetime | None = None
+    ) -> str:
+        """Start or cancel one account's subscription, or all current bindings."""
+        if not self.config.is_group_allowed(scope) or not origin:
+            raise PermissionDeniedError("订阅需要在白名单群内操作。")
+        data = await self._loader()
+        accounts = [WatchedAccount.from_dict(item) for item in data.get(scope, [])]
+        if not accounts:
+            raise AccountNotFoundError("当前群没有配置监督账户。")
+        target = target.strip()
+        selected = accounts
+        if target:
+            selected = [a for a in accounts if a.username.lower() == target.lower()]
+            if not selected:
+                selected = [a for a in accounts if a.label == target]
+            if not selected:
+                raise AccountNotFoundError("只能订阅本群已绑定的 GitHub 账户，请先用 /ghw list 查看。")
+            if len(selected) > 1:
+                raise InvalidAccountError("昵称重复，请指定 GitHub 用户名。")
+
+        current = now or datetime.now(timezone.utc)
+        schedule = Subscription(origin, current)
+        changed = 0
+        for index, account in enumerate(accounts):
+            if target and account != selected[0]:
+                continue
+            existing = account.subscription
+            if enabled and existing and existing.expires_at > current:
+                continue
+            if not enabled and not existing:
+                continue
+            accounts[index] = replace(account, subscription=schedule if enabled else None)
+            changed += 1
+        if changed:
+            data[scope] = [account.to_dict() for account in accounts]
+            await self._saver(data)
+        if not enabled:
+            return f"已取消 {changed} 个账户的订阅。" if changed else "所选账户没有进行中的订阅。"
+        if not changed:
+            return "所选账户已在订阅中，到期时间不变。发送 /ghw list 查看。"
+        subject = f"@{selected[0].username}" if target else f"{changed} 个账户"
+        return (
+            f"已订阅 {subject}，持续 12 小时，每 30 分钟向本群推送一次。\n"
+            f"首次推送：{self._format_local(schedule.next_at)}\n"
+            f"自动结束：{self._format_local(schedule.expires_at)}"
+        )
+
+    @_serialized_write
+    async def claim_subscriptions(
+        self, now: datetime, *, running: bool = False
+    ) -> tuple[dict[tuple[str, str], list[WatchedAccount]], datetime | None]:
+        """Claim at most the latest due round per binding before doing any network I/O."""
+        data = await self._loader()
+        due: dict[tuple[str, str], list[WatchedAccount]] = {}
+        next_at = None
+        changed = False
+        for scope, rows in data.items():
+            if scope.startswith("_") or not isinstance(rows, list):
+                continue
+            for row in rows:
+                if not isinstance(row, dict) or "subscription" not in row:
+                    continue
+                sub = Subscription.from_dict(row["subscription"])
+                # Only a running timer may wake slightly late for round 24.
+                # A restart must never revive a subscription past its deadline.
+                if (
+                    not sub
+                    or not self.config.is_group_allowed(scope)
+                    or sub.last_round >= sub.ROUNDS
+                    or now > sub.expires_at + (timedelta(minutes=1) if running else timedelta())
+                ):
+                    row.pop("subscription")
+                    changed = True
+                    continue
+                if now >= sub.next_at:
+                    number = (now - sub.started_at) // sub.INTERVAL
+                    sub = replace(sub, last_round=number)
+                    row["subscription"] = sub.to_dict()
+                    changed = True
+                    due.setdefault((scope, sub.origin), []).append(WatchedAccount.from_dict(row))
+                if sub.last_round < sub.ROUNDS and (next_at is None or sub.next_at < next_at):
+                    next_at = sub.next_at
+        if changed:
+            await self._saver(data)
+        return due, next_at
+
+    def format_account_list(self, accounts: Sequence[WatchedAccount]) -> str:
+        """Show active subscriptions alongside their existing bindings."""
+        lines = ["当前监督账户："]
+        now = datetime.now(timezone.utc)
+        for account in accounts:
+            line = f"- {account.label} (@{account.username})"
+            sub = account.subscription
+            if sub and sub.expires_at > now:
+                line += f" · 订阅至 {self._format_local(sub.expires_at)}"
+            lines.append(line)
+        return "\n".join(lines)
 
     async def find_account(self, scope: str, username: str) -> WatchedAccount | None:
         """Return the watched account matching a username, ignoring case."""
@@ -395,7 +512,9 @@ class ContributionService:
         await self._save_result(scope, result)
         return result
 
-    async def check_all(self, scope: str) -> tuple[list[AccountCheckResult], list[str]]:
+    async def check_all(
+        self, scope: str, *, skip_subscribed: bool = False
+    ) -> tuple[list[AccountCheckResult], list[str]]:
         """Check every configured account, returning results and failure notes.
 
         One failing account must not stop the remaining accounts from being
@@ -405,6 +524,8 @@ class ContributionService:
         results: list[AccountCheckResult] = []
         failures: list[str] = []
         for account in accounts:
+            if skip_subscribed and account.subscription:
+                continue
             try:
                 results.append(await self.check_account(scope, account.username))
             except Exception as exc:  # noqa: BLE001 - reported to the caller
@@ -456,6 +577,7 @@ class ContributionService:
             failures=tuple(failures),
         )
 
+    @_serialized_write
     async def remember_scope(self, scope: str, umo: str, group_id: str) -> None:
         """Store the session origin so scheduled checks can push messages."""
         data = await self._loader()
@@ -480,6 +602,7 @@ class ContributionService:
                 targets.append((scope, umo))
         return targets
 
+    @_serialized_write
     async def should_announce(self, scope: str, result: AccountCheckResult) -> bool:
         """Decide whether a result should be pushed, honoring the config flags.
 
@@ -660,6 +783,7 @@ class ContributionService:
         source = f"{result.status}:{result.summary.total_count}:{result.summary.code_count}:{latest_id}"
         return hashlib.sha256(source.encode()).hexdigest()
 
+    @_serialized_write
     async def _save_result(self, scope: str, result: AccountCheckResult) -> None:
         """Persist the latest result without touching announcement state."""
         data = await self._loader()
@@ -667,7 +791,7 @@ class ContributionService:
         results[self._state_key(scope, result)] = result.to_dict()
         await self._saver(data)
 
-    def format_result(self, result: AccountCheckResult) -> str:
+    def format_result(self, result: AccountCheckResult, *, compact: bool = False) -> str:
         """Format a check result as a concise Chinese chat message.
 
         The fixed sentence is configured per status; when ``random_conclusion``
@@ -687,6 +811,12 @@ class ContributionService:
         else:
             conclusion = self.config.fixed_conclusion(result.status)
         conclusion = render_conclusion(conclusion, result.status, repository, language)
+        if compact:
+            source = "（本地缓存）" if result.stale else ""
+            return (
+                f"{label} (@{username}) 最近 {result.window_hours} 小时{source}\n"
+                f"代码活动 {summary.code_count}，普通活动 {summary.ordinary_count}。{conclusion}"
+            )
         lines = [
             f"{label} (@{username}) 最近 {result.window_hours} 小时 GitHub 状态：",
             f"- 活动总数：{summary.total_count}",

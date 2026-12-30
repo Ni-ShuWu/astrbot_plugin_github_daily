@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
@@ -31,11 +32,15 @@ ACTION_ALIASES = {
     "s": "status",
     "r": "repo",
     "rs": "repos",
+    "sub": "subscribe",
+    "unsub": "unsubscribe",
     "d": "detail",
     "h": "help",
 }
 SELF_MANAGED_ACTIONS = frozenset({"add", "remove"})
-PUBLIC_QUERY_ACTIONS = frozenset({"check", "status", "list", "repo", "repos", "detail"})
+PUBLIC_QUERY_ACTIONS = frozenset({
+    "check", "status", "list", "repo", "repos", "detail", "subscribe", "unsubscribe",
+})
 
 REPOS_USAGE = (
     "用法：/ghw repos <GitHub用户名或昵称> [页码]，"
@@ -150,13 +155,20 @@ class GithubDailyPlugin(Star):
                 "github_daily 内部模块版本不一致，请删除插件目录后重新安装并重启 AstrBot。",
             )
         self._service = ContributionService(self._config, self._load_data, self._save_data)
+        self._subscription_changed = asyncio.Event()
+        self._subscription_task: asyncio.Task[None] | None = None
         self._task: asyncio.Task[None] | None = None
         if self._config.auto_check_enabled:
             self._task = asyncio.create_task(self._monitor_loop())
 
+    async def initialize(self) -> None:
+        """Resume saved schedules even when regular auto-checks are disabled."""
+        if self._subscription_task is None or self._subscription_task.done():
+            self._subscription_task = asyncio.create_task(self._subscription_loop())
+
     @filter.command("github_watch", alias={"ghw"})
     async def github_watch(self, event: AstrMessageEvent, action: str = "help", target: str = "", extra: str = ""):
-        """管理 GitHub 监督：add/remove/list/check/repo/repos/detail/status/help。"""
+        """管理 GitHub 监督：add/remove/list/sub/unsub/check/repo/repos/detail/status/help。"""
         group_id = str(event.get_group_id() or "").strip()
         if not self._config.is_group_allowed(group_id):
             yield event.plain_result("当前群聊不在 GitHub 监督白名单内。")
@@ -192,13 +204,24 @@ class GithubDailyPlugin(Star):
                     actor_id=event.get_sender_id(),
                     is_admin=is_admin,
                 )
+                if removed:
+                    self._subscription_changed.set()
                 yield event.plain_result("已移除监督账户。" if removed else "未找到该监督账户。")
+            elif action in {"subscribe", "unsubscribe"}:
+                if extra:
+                    yield event.plain_result(f"用法：/ghw {action} [用户名或昵称]")
+                    return
+                reply = await self._service.set_subscription(
+                    scope, event.unified_msg_origin, target, enabled=action == "subscribe"
+                )
+                self._subscription_changed.set()
+                yield event.plain_result(reply)
             elif action == "list":
                 accounts = await self._service.list_accounts(scope)
                 if not accounts:
                     yield event.plain_result("当前群没有配置监督账户。")
                     return
-                yield event.plain_result("当前监督账户：\n" + "\n".join(f"- {item.label} (@{item.username})" for item in accounts))
+                yield event.plain_result(self._service.format_account_list(accounts))
             elif action == "repo":
                 if not target:
                     yield event.plain_result("用法：/github_watch repo <owner/repo>")
@@ -273,13 +296,68 @@ class GithubDailyPlugin(Star):
             yield event.plain_result("操作失败：插件遇到未预期错误，请查看日志。")
 
     async def terminate(self) -> None:
-        """Stop the periodic monitor task when the plugin unloads."""
-        if self._task is not None:
-            self._task.cancel()
+        """Stop both workers without discarding saved subscription times."""
+        tasks = [task for task in (self._task, self._subscription_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def _subscription_loop(self) -> None:
+        """Sleep until the next absolute deadline or a binding change."""
+        running = False
+        while True:
             try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+                self._subscription_changed.clear()
+                due, next_at = await self._service.claim_subscriptions(
+                    datetime.now(timezone.utc), running=running
+                )
+                running = True
+                if due:
+                    for (scope, origin), accounts in due.items():
+                        try:
+                            await self._send_subscription(scope, origin, accounts)
+                        except Exception:
+                            logger.exception("github_daily subscription delivery failed for %s", scope)
+                    # Re-read after network I/O to retire completed schedules.
+                    continue
+                delay = None
+                if next_at is not None:
+                    delay = max(0.0, (next_at - datetime.now(timezone.utc)).total_seconds())
+                try:
+                    await asyncio.wait_for(self._subscription_changed.wait(), timeout=delay)
+                except asyncio.TimeoutError:
+                    pass
+            except Exception:
+                logger.exception("github_daily subscription scheduler failed")
+                await asyncio.sleep(30)
+
+    async def _send_subscription(self, scope: str, origin: str, accounts: list) -> None:
+        """Combine due accounts into one message and honor cancellation during a fetch."""
+        if not self._config.is_group_allowed(scope):
+            return
+        reports = []
+        for account in accounts:
+            try:
+                result = await self._service.check_account(scope, account.username)
+                report = self._service.format_result(result, compact=len(accounts) > 1)
+            except Exception:
+                logger.exception("github_daily subscription check failed for %s", account.username)
+                report = f"{account.label} (@{account.username}) 本轮查询失败。"
+            reports.append((account, report))
+
+        active = {
+            item.username.lower(): item.subscription
+            for item in await self._service.list_accounts(scope)
+        }
+        blocks = []
+        for account, report in reports:
+            sub = account.subscription
+            if sub and active.get(account.username.lower()) == sub:
+                end = "，订阅结束" if sub.last_round == sub.ROUNDS else ""
+                blocks.append(f"第 {sub.last_round}/{sub.ROUNDS} 次{end} · {report}")
+        if blocks:
+            message = "GitHub 订阅播报\n" + "\n\n".join(blocks)
+            await self.context.send_message(origin, MessageChain().message(message))
 
     async def _monitor_loop(self) -> None:
         """Periodically check whitelisted scopes and announce meaningful changes."""
@@ -305,7 +383,7 @@ class GithubDailyPlugin(Star):
             )
             return
         for scope, umo in targets:
-            results, failures = await self._service.check_all(scope)
+            results, failures = await self._service.check_all(scope, skip_subscribed=True)
             for failure in failures:
                 logger.warning("automatic GitHub check failed for %s: %s", scope, failure)
             for result in results:
@@ -321,7 +399,7 @@ class GithubDailyPlugin(Star):
                         scope,
                     )
 
-    async def _load_data(self) -> dict[str, list[dict]]:
+    async def _load_data(self) -> dict[str, Any]:
         """Load plugin data from AstrBot's asynchronous KV store."""
         raw = await self.get_kv_data("watch_data", {})
         if isinstance(raw, str):
@@ -331,7 +409,7 @@ class GithubDailyPlugin(Star):
                 return {}
         return raw if isinstance(raw, dict) else {}
 
-    async def _save_data(self, data: dict[str, list[dict]]) -> None:
+    async def _save_data(self, data: dict[str, Any]) -> None:
         """Persist plugin data to AstrBot's asynchronous KV store."""
         await self.put_kv_data("watch_data", data)
 
@@ -363,7 +441,10 @@ class GithubDailyPlugin(Star):
             "GitHub 监督命令（/ghw 为 /github_watch 简写）：",
             "/github_watch add/a <用户名> [昵称] - 绑定自己的 GitHub 账户",
             "/github_watch remove/rm <用户名> - 解绑（本人或管理员）",
-            "/github_watch list/ls - 查看监督账户",
+            "/github_watch list/ls - 查看监督账户和订阅到期时间",
+            "/github_watch subscribe/sub [用户名或昵称] - 订阅本群已绑定账户，每 30 分钟推送一次，持续 12 小时",
+            "/github_watch unsubscribe/unsub [用户名或昵称] - 取消订阅，保留绑定",
+            "订阅或取消时省略用户名，对本群全部已绑定账户生效。",
             "/github_watch check/status/c/s [用户名] - 检查贡献状态",
             "/github_watch detail/d <用户名> [条数] - 查看指定用户最新活动的详情（默认 1 条，合并转发）",
             "/github_watch repo/r <owner/repo> - 查看绑定成员在该仓库的贡献",

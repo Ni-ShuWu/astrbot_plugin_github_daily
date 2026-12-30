@@ -1,12 +1,14 @@
 # astrbot_plugin_github_daily
 
-一个用于 AstrBot 群聊的 GitHub 代码活动监督插件。可以查询群友最近的公开活动，查看每个用户提交过的仓库，或按仓库汇总群成员贡献。命令支持 `/github_watch` 和简写 `/ghw`，子命令支持 `add/a`、`remove/rm`、`list/ls`、`check/c`、`status/s`、`detail/d`、`repo/r`、`repos/rs`、`help/h`。
+一个用于 AstrBot 群聊的 GitHub 代码活动监督插件。可以查询或订阅群友最近的公开活动，查看每个用户提交过的仓库，或按仓库汇总群成员贡献。命令支持 `/github_watch` 和简写 `/ghw`，子命令支持 `add/a`、`remove/rm`、`list/ls`、`subscribe/sub`、`unsubscribe/unsub`、`check/c`、`status/s`、`detail/d`、`repo/r`、`repos/rs`、`help/h`。
 
 ## 功能
 
 - `/github_watch add <用户名> [昵称]` 绑定 GitHub 账户（无需管理员）
 - `/github_watch remove <用户名>` 解绑自己的账户
-- `/github_watch list` 查看当前群账户
+- `/github_watch list` 查看当前群账户和订阅到期时间
+- `/github_watch subscribe [用户名或昵称]` 订阅已绑定账户，持续 12 小时，每 30 分钟向群内推送一次
+- `/github_watch unsubscribe [用户名或昵称]` 提前取消订阅，保留绑定
 - `/github_watch check [用户名]` 检查最近活动
 - `/github_watch detail <用户名> [条数]` 查看指定用户最新活动的详情（默认合并转发）
 - `/github_watch repo <owner/repo>` 查看绑定成员在该仓库的贡献
@@ -46,6 +48,7 @@ pip install -r requirements.txt
 | 解绑自己的账户 | 允许 | 允许 |
 | 重新绑定已有他人账户 | 拒绝 | 允许 |
 | `list` / `check` / `status` / `detail` / `repo` / `repos` | 由 `allow_public_query` 控制 | 允许 |
+| `subscribe` / `unsubscribe` | 由 `allow_public_query` 控制 | 允许 |
 
 两个开关：
 
@@ -141,6 +144,24 @@ GitHub 未认证请求的限额是 **60 次/小时**（按出口 IP 计），填
 `detail` 的头部会直接显示当前剩余额度，方便群里观察消耗。
 
 > 说明：GitHub 对带 `If-None-Match` 的条件请求返回的 `304 Not Modified` **同样计入限额**（本项目实测确认：连续请求的 `x-ratelimit-remaining` 每次都 −1），所以插件没有靠 ETag “省额度”，而是从源头减少请求。
+
+## 12 小时订阅
+
+在白名单群内发送以下命令。订阅由群内成员共享，消息发到开启订阅的群。
+
+| 命令 | 效果 |
+| --- | --- |
+| `/ghw sub Ni-ShuWu` | 订阅本群已绑定的 GitHub 用户，也可用绑定昵称 |
+| `/ghw sub` | 订阅本群当前全部绑定账户，后续新增的账户需另行订阅 |
+| `/ghw ls` | 查看订阅到期时间 |
+| `/ghw unsub Ni-ShuWu` | 仅取消该账户的订阅 |
+| `/ghw unsub` | 取消本群全部订阅 |
+
+订阅后第 30 分钟首次推送，之后每 30 分钟一次，第 12 小时推送第 24 次后结束。即使状态没有变化也会推送。同一群同轮到期的多个账户合并为一条消息。活动统计范围沿用 `check` 的 `window_hours`，默认最近 24 小时。
+
+重复订阅不会延长已有订阅。解绑会同时移除该账户的订阅。重启后沿用原到期时间，错过多轮时只处理最近一轮。某轮查询失败会在消息中标注，消息投递失败会记录日志，下一轮按原计划执行。
+
+订阅无需开启 `auto_check_enabled`，不受普通播报的状态变化和最短间隔限制。订阅期间普通自动播报会跳过该账户，结束后恢复原规则。
 
 ## 自动播报
 

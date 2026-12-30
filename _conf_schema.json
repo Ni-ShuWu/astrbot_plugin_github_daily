@@ -37,7 +37,7 @@
   },
   "auto_check_enabled": {
     "type": "bool",
-    "description": "是否启用定时自动检查",
+    "description": "是否启用定时自动检查。12 小时订阅独立运行，无需开启此项",
     "default": false
   },
   "auto_check_interval_seconds": {
@@ -62,7 +62,7 @@
   },
   "allow_public_query": {
     "type": "bool",
-    "description": "允许非管理员使用 list、check、status、detail、repo 和 repos 查询贡献状态",
+    "description": "允许非管理员查询贡献状态、订阅和取消本群已绑定账户的推送",
     "default": true
   },
   "allowed_group_ids": {

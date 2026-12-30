@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from .errors import InvalidRepositoryError
@@ -78,6 +78,46 @@ class RepositoryRef:
 
 
 @dataclass(slots=True, frozen=True)
+class Subscription:
+    """One group's fixed half-hour schedule for a bound account."""
+
+    INTERVAL = timedelta(minutes=30)
+    ROUNDS = 24
+
+    origin: str
+    started_at: datetime
+    last_round: int = 0
+
+    @property
+    def expires_at(self) -> datetime:
+        return self.started_at + self.ROUNDS * self.INTERVAL
+
+    @property
+    def next_at(self) -> datetime:
+        return self.started_at + (self.last_round + 1) * self.INTERVAL
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "origin": self.origin,
+            "started_at": _format_datetime(self.started_at),
+            "last_round": self.last_round,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> Subscription | None:
+        if not isinstance(data, dict) or not data.get("origin"):
+            return None
+        try:
+            started = _parse_datetime(data.get("started_at"))
+            last = int(data.get("last_round", 0))
+        except (AttributeError, TypeError, ValueError):
+            return None
+        if started is None or not 0 <= last <= cls.ROUNDS:
+            return None
+        return cls(str(data["origin"]), started, last)
+
+
+@dataclass(slots=True, frozen=True)
 class WatchedAccount:
     """A GitHub account monitored in one chat scope."""
 
@@ -85,6 +125,7 @@ class WatchedAccount:
     display_name: str | None = None
     added_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
     owner_id: str | None = None
+    subscription: Subscription | None = None
 
     @property
     def label(self) -> str:
@@ -102,6 +143,7 @@ class WatchedAccount:
             "display_name": self.display_name,
             "added_at": _format_datetime(self.added_at),
             "owner_id": self.owner_id,
+            **({"subscription": self.subscription.to_dict()} if self.subscription else {}),
         }
 
     @classmethod
@@ -112,6 +154,7 @@ class WatchedAccount:
             display_name=data.get("display_name"),
             added_at=_parse_datetime(data.get("added_at")) or datetime.now(timezone.utc),
             owner_id=str(data["owner_id"]) if data.get("owner_id") else None,
+            subscription=Subscription.from_dict(data.get("subscription")),
         )
 
 
