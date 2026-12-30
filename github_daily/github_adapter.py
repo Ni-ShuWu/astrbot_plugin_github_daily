@@ -26,7 +26,9 @@ class GitHubAdapter:
     #: Never sleep longer than this inside a retry; fail fast instead.
     MAX_RETRY_SLEEP_SECONDS = 30.0
 
-    def __init__(self, token: str = "", timeout_seconds: float = 10.0, max_retries: int = 2) -> None:
+    def __init__(
+        self, token: str = "", timeout_seconds: float = 10.0, max_retries: int = 2
+    ) -> None:
         """Configure authentication, request timeout and retry behavior."""
         self._token = token.strip()
         self._timeout = max(1.0, timeout_seconds)
@@ -63,11 +65,17 @@ class GitHubAdapter:
                     # spent - retrying an exhausted quota just burns more time.
                     response.status_code == 429 and self.rate_limit.wait_seconds() <= 0
                 )
-                if retryable and delay <= self.MAX_RETRY_SLEEP_SECONDS and attempt < self._max_retries:
+                if (
+                    retryable
+                    and delay <= self.MAX_RETRY_SLEEP_SECONDS
+                    and attempt < self._max_retries
+                ):
                     await asyncio.sleep(delay)
                     continue
                 message = self._error_message(response)
-                raise GitHubApiError(message, status_code=response.status_code, retry_after_seconds=retry_after)
+                raise GitHubApiError(
+                    message, status_code=response.status_code, retry_after_seconds=retry_after
+                )
             except httpx.RequestError as exc:
                 if attempt >= self._max_retries:
                     raise GitHubApiError(f"GitHub request failed: {exc}") from exc
@@ -170,14 +178,22 @@ class GitHubAdapter:
             detail["action"] = "created" if event_type == "CreateEvent" else "deleted"
             if repository:
                 detail["url"] = cls._repository_url(repository, ref, ref_type, event_type)
-        elif event_type in {"PullRequestEvent", "PullRequestReviewEvent", "PullRequestReviewThreadEvent"}:
-            pull = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+        elif event_type in {
+            "PullRequestEvent",
+            "PullRequestReviewEvent",
+            "PullRequestReviewThreadEvent",
+        }:
+            pull = (
+                payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+            )
             detail["action"] = cls._clean_text(payload.get("action"), 32) or None
             detail["number"] = pull.get("number") if isinstance(pull.get("number"), int) else None
             detail["title"] = cls._clean_text(pull.get("title"), 200) or None
             detail["url"] = cls._clean_text(pull.get("html_url"), 300) or None
         elif event_type == "PullRequestReviewCommentEvent":
-            pull = payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+            pull = (
+                payload.get("pull_request") if isinstance(payload.get("pull_request"), dict) else {}
+            )
             comment = payload.get("comment") if isinstance(payload.get("comment"), dict) else {}
             detail["action"] = cls._clean_text(payload.get("action"), 32) or None
             detail["number"] = pull.get("number") if isinstance(pull.get("number"), int) else None
@@ -251,7 +267,9 @@ class GitHubAdapter:
         return " ".join(first_line.split())[:limit]
 
     @staticmethod
-    def _repository_url(repository: str, ref: str | None, ref_type: str | None, event_type: str) -> str:
+    def _repository_url(
+        repository: str, ref: str | None, ref_type: str | None, event_type: str
+    ) -> str:
         """Build a browseable URL for the ref-based create/delete events."""
         if event_type == "CreateEvent" and ref:
             if ref_type == "tag":

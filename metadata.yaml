@@ -1,8 +1,8 @@
 name: astrbot_plugin_github_daily
-desc: 检测指定 GitHub 账户近期公开贡献，帮助群聊判断是在写代码还是摸鱼。
-version: 1.6.0
+desc: 查询 GitHub 用户的公开活动和各仓库贡献，支持为群内已绑定账户订阅 12 小时的定时播报。
+version: "1.7.0"
 author: Ni-ShuWu
 repo: https://github.com/Ni-ShuWu/astrbot_plugin_github_daily
 display_name: GitHub Daily 代码监督
 short_desc: 监督群友 GitHub 贡献状态
-astrbot_version: ">=4.9.2"
+astrbot_version: ">=4.26.8"

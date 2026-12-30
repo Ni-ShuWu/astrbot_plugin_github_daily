@@ -43,13 +43,13 @@ class RepositoryRef:
         return f"{self.owner}/{self.name}"
 
     @classmethod
-    def parse(cls, value: str) -> "RepositoryRef":
+    def parse(cls, value: str) -> RepositoryRef:
         """Parse ``owner/name``, a github.com URL or an SSH remote into a reference."""
         text = str(value or "").strip()
         host = ""
         if text.startswith("git@"):
             host, _, path = text.partition(":")
-            host = host[len("git@"):]
+            host = host[len("git@") :]
         elif "://" in text:
             host, _, path = text.split("://", 1)[1].partition("/")
             host = host.split("@")[-1]  # Drop credentials such as user:token@.
@@ -59,8 +59,7 @@ class RepositoryRef:
             host, _, path = path.partition("/")
         if host and host.lower() != "github.com":
             raise InvalidRepositoryError("目前只支持 github.com 上的仓库")
-        if path.endswith(".git"):
-            path = path[: -len(".git")]
+        path = path.removesuffix(".git")
         segments = [part for part in path.strip("/").split("/") if part]
         if host:
             segments = segments[:2]  # A pasted URL may carry a /tree/main suffix.
@@ -147,7 +146,7 @@ class WatchedAccount:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "WatchedAccount":
+    def from_dict(cls, data: dict[str, Any]) -> WatchedAccount:
         """Build an account from persisted JSON data."""
         return cls(
             username=str(data["username"]),
@@ -208,7 +207,7 @@ class GitHubActivity:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "GitHubActivity":
+    def from_dict(cls, data: dict[str, Any]) -> GitHubActivity:
         """Build an activity from persisted JSON data."""
         created_at = _parse_datetime(data.get("created_at"))
         if created_at is None:
@@ -225,9 +224,7 @@ class GitHubActivity:
             ref=data.get("ref"),
             ref_type=data.get("ref_type"),
             commit_count=(
-                int(data["commit_count"])
-                if data.get("commit_count") is not None
-                else None
+                int(data["commit_count"]) if data.get("commit_count") is not None else None
             ),
             before=data.get("before"),
             head=data.get("head"),
@@ -259,14 +256,16 @@ class ActivitySummary:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "ActivitySummary":
+    def from_dict(cls, data: dict[str, Any]) -> ActivitySummary:
         """Build a summary from persisted JSON data."""
         latest = data.get("latest_activity")
         return cls(
             total_count=int(data.get("total_count", 0)),
             code_count=int(data.get("code_count", 0)),
             ordinary_count=int(data.get("ordinary_count", 0)),
-            event_counts={str(key): int(value) for key, value in data.get("event_counts", {}).items()},
+            event_counts={
+                str(key): int(value) for key, value in data.get("event_counts", {}).items()
+            },
             latest_activity=GitHubActivity.from_dict(latest) if latest else None,
         )
 
@@ -307,7 +306,7 @@ class AccountCheckResult:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "AccountCheckResult":
+    def from_dict(cls, data: dict[str, Any]) -> AccountCheckResult:
         """Build a result from persisted JSON data."""
         checked_at = _parse_datetime(data.get("checked_at"))
         if checked_at is None:
@@ -343,7 +342,7 @@ class WatchState:
         }
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "WatchState":
+    def from_dict(cls, data: dict[str, Any]) -> WatchState:
         """Build state from persisted JSON data."""
         return cls(
             status=str(data["status"]),

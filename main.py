@@ -18,7 +18,7 @@ try:  # Merged forward messages ("合并转发") exist since AstrBot 4.9.2.
 except ImportError:  # pragma: no cover - only for unusually old AstrBot builds
     Node = Nodes = Plain = Reply = None  # type: ignore[assignment]
 
-__version__ = "1.6.0"
+__version__ = "1.7.0"
 
 #: AstrBot platforms whose adapters understand merged forward ("Nodes") messages.
 FORWARD_CAPABLE_PLATFORMS = frozenset({"aiocqhttp", "satori"})
@@ -38,13 +38,21 @@ ACTION_ALIASES = {
     "h": "help",
 }
 SELF_MANAGED_ACTIONS = frozenset({"add", "remove"})
-PUBLIC_QUERY_ACTIONS = frozenset({
-    "check", "status", "list", "repo", "repos", "detail", "subscribe", "unsubscribe",
-})
+PUBLIC_QUERY_ACTIONS = frozenset(
+    {
+        "check",
+        "status",
+        "list",
+        "repo",
+        "repos",
+        "detail",
+        "subscribe",
+        "unsubscribe",
+    }
+)
 
 REPOS_USAGE = (
-    "用法：/ghw repos <GitHub用户名或昵称> [页码]，"
-    "也可以引用 GitHub 播报后发送 /ghw repos。"
+    "用法：/ghw repos <GitHub用户名或昵称> [页码]，也可以引用 GitHub 播报后发送 /ghw repos。"
 )
 
 DETAIL_USAGE = (
@@ -127,7 +135,8 @@ def _import_bundled_modules() -> tuple[type, type, type, type]:
     if str(plugin_root) not in sys.path:
         sys.path.insert(0, str(plugin_root))
     for module_name in [
-        name for name in list(sys.modules)
+        name
+        for name in list(sys.modules)
         if name == "github_daily" or name.startswith("github_daily.")
     ]:
         del sys.modules[module_name]
@@ -139,7 +148,9 @@ def _import_bundled_modules() -> tuple[type, type, type, type]:
     return PluginConfig, GitHubDailyError, PermissionDeniedError, ContributionService
 
 
-PluginConfig, GitHubDailyError, PermissionDeniedError, ContributionService = _import_bundled_modules()
+PluginConfig, GitHubDailyError, PermissionDeniedError, ContributionService = (
+    _import_bundled_modules()
+)
 
 
 class GithubDailyPlugin(Star):
@@ -158,16 +169,18 @@ class GithubDailyPlugin(Star):
         self._subscription_changed = asyncio.Event()
         self._subscription_task: asyncio.Task[None] | None = None
         self._task: asyncio.Task[None] | None = None
-        if self._config.auto_check_enabled:
-            self._task = asyncio.create_task(self._monitor_loop())
 
     async def initialize(self) -> None:
-        """Resume saved schedules even when regular auto-checks are disabled."""
+        """Start workers after AstrBot has activated the plugin and bound its KV store."""
+        if self._config.auto_check_enabled and (self._task is None or self._task.done()):
+            self._task = asyncio.create_task(self._monitor_loop())
         if self._subscription_task is None or self._subscription_task.done():
             self._subscription_task = asyncio.create_task(self._subscription_loop())
 
     @filter.command("github_watch", alias={"ghw"})
-    async def github_watch(self, event: AstrMessageEvent, action: str = "help", target: str = "", extra: str = ""):
+    async def github_watch(
+        self, event: AstrMessageEvent, action: str = "help", target: str = "", extra: str = ""
+    ):
         """管理 GitHub 监督：add/remove/list/sub/unsub/check/repo/repos/detail/status/help。"""
         group_id = str(event.get_group_id() or "").strip()
         if not self._config.is_group_allowed(group_id):
@@ -238,7 +251,9 @@ class GithubDailyPlugin(Star):
                     return
                 targets = [target] if target else [item.username for item in accounts]
                 results = [await self._service.check_account(scope, item) for item in targets]
-                yield event.plain_result("\n\n".join(self._service.format_result(item) for item in results))
+                yield event.plain_result(
+                    "\n\n".join(self._service.format_result(item) for item in results)
+                )
             elif action in {"detail", "repos"}:
                 username = target
                 if action == "detail":
@@ -272,7 +287,9 @@ class GithubDailyPlugin(Star):
                     yield event.plain_result(report)
                     return
                 limit = max(1, min(limit, self._config.detail_max_entries))
-                activities, stale = await self._service.fetch_activities(username, detail_limit=limit)
+                activities, stale = await self._service.fetch_activities(
+                    username, detail_limit=limit
+                )
                 if not activities:
                     yield event.plain_result(f"{label} (@{username}) 目前没有公开活动记录。")
                     return
@@ -283,7 +300,9 @@ class GithubDailyPlugin(Star):
                     limit=limit,
                     stale=stale,
                 )
-                forward = _forward_result(event, blocks) if self._config.detail_use_forward else None
+                forward = (
+                    _forward_result(event, blocks) if self._config.detail_use_forward else None
+                )
                 yield forward if forward is not None else event.plain_result("\n\n".join(blocks))
             else:
                 yield event.plain_result(self._help_text())
@@ -317,7 +336,9 @@ class GithubDailyPlugin(Star):
                         try:
                             await self._send_subscription(scope, origin, accounts)
                         except Exception:
-                            logger.exception("github_daily subscription delivery failed for %s", scope)
+                            logger.exception(
+                                "github_daily subscription delivery failed for %s", scope
+                            )
                     # Re-read after network I/O to retire completed schedules.
                     continue
                 delay = None
@@ -357,7 +378,13 @@ class GithubDailyPlugin(Star):
                 blocks.append(f"第 {sub.last_round}/{sub.ROUNDS} 次{end} · {report}")
         if blocks:
             message = "GitHub 订阅播报\n" + "\n\n".join(blocks)
-            await self.context.send_message(origin, MessageChain().message(message))
+            await self._send_report(origin, message)
+
+    async def _send_report(self, origin: str, message: str) -> None:
+        """AstrBot returns False rather than raising if no platform matches the origin."""
+        delivered = await self.context.send_message(origin, MessageChain().message(message))
+        if delivered is False:
+            logger.warning("github_daily: 未找到匹配的消息平台，本轮播报未发送。")
 
     async def _monitor_loop(self) -> None:
         """Periodically check whitelisted scopes and announce meaningful changes."""
@@ -390,8 +417,7 @@ class GithubDailyPlugin(Star):
                 try:
                     if not await self._service.should_announce(scope, result):
                         continue
-                    chain = MessageChain().message(self._service.format_result(result))
-                    await self.context.send_message(umo, chain)
+                    await self._send_report(umo, self._service.format_result(result))
                 except Exception:
                     logger.exception(
                         "failed to announce GitHub status for %s in scope %s",
@@ -437,18 +463,18 @@ class GithubDailyPlugin(Star):
     @staticmethod
     def _help_text() -> str:
         """Return command help text."""
-        return "\n".join([
-            "GitHub 监督命令（/ghw 为 /github_watch 简写）：",
-            "/github_watch add/a <用户名> [昵称] - 绑定自己的 GitHub 账户",
-            "/github_watch remove/rm <用户名> - 解绑（本人或管理员）",
-            "/github_watch list/ls - 查看监督账户和订阅到期时间",
-            "/github_watch subscribe/sub [用户名或昵称] - 订阅本群已绑定账户，每 30 分钟推送一次，持续 12 小时",
-            "/github_watch unsubscribe/unsub [用户名或昵称] - 取消订阅，保留绑定",
-            "订阅或取消时省略用户名，对本群全部已绑定账户生效。",
-            "/github_watch check/status/c/s [用户名] - 检查贡献状态",
-            "/github_watch detail/d <用户名> [条数] - 查看指定用户最新活动的详情（默认 1 条，合并转发）",
-            "/github_watch repo/r <owner/repo> - 查看绑定成员在该仓库的贡献",
-            "/github_watch repos/rs <用户名或昵称> [页码] - 查看该用户提交过的仓库及贡献",
-            "/github_watch help/h - 查看帮助",
-            "引用一条播报消息后可发送 /ghw detail [条数] 查看活动详情，或发送 /ghw repos 查看仓库贡献。",
-        ])
+        return (
+            "GitHub 监督命令（/ghw 为 /github_watch 简写）：\n"
+            "/github_watch add/a <用户名> [昵称] - 绑定自己的 GitHub 账户\n"
+            "/github_watch remove/rm <用户名> - 解绑（本人或管理员）\n"
+            "/github_watch list/ls - 查看监督账户和订阅到期时间\n"
+            "/github_watch subscribe/sub [用户名或昵称] - 订阅本群已绑定账户，每 30 分钟推送一次，持续 12 小时\n"
+            "/github_watch unsubscribe/unsub [用户名或昵称] - 取消订阅，保留绑定\n"
+            "订阅或取消时省略用户名，对本群全部已绑定账户生效。\n"
+            "/github_watch check/status/c/s [用户名] - 检查贡献状态\n"
+            "/github_watch detail/d <用户名> [条数] - 查看指定用户最新活动的详情（默认 1 条，合并转发）\n"
+            "/github_watch repo/r <owner/repo> - 查看绑定成员在该仓库的贡献\n"
+            "/github_watch repos/rs <用户名或昵称> [页码] - 查看该用户提交过的仓库及贡献\n"
+            "/github_watch help/h - 查看帮助\n"
+            "引用一条播报消息后可发送 /ghw detail [条数] 查看活动详情，或发送 /ghw repos 查看仓库贡献。"
+        )

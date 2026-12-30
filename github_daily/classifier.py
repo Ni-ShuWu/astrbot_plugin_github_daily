@@ -3,14 +3,16 @@
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from datetime import datetime, timedelta, timezone
-from typing import Iterable
 
 from .config import DEFAULT_CODE_EVENT_TYPES
 from .models import REPOSITORY_SLUG_PATTERN, ActivitySummary, GitHubActivity
 
 
-def filter_by_repository(activities: Iterable[GitHubActivity], repository: str) -> list[GitHubActivity]:
+def filter_by_repository(
+    activities: Iterable[GitHubActivity], repository: str
+) -> list[GitHubActivity]:
     """Return the activities that happened in one ``owner/name`` repository."""
     target = repository.strip().lower()
     return [item for item in activities if (item.repository or "").strip().lower() == target]

@@ -160,13 +160,17 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         # Start midway through round 1, then advance to round 2 without a real wait.
         with patch.object(main, "datetime") as clock, patch.object(main.logger, "exception") as log:
             clock.now.side_effect = lambda tz: (
-                self.now + timedelta(minutes=30) if self.context.send_message.await_count else self.now
+                self.now + timedelta(minutes=30)
+                if self.context.send_message.await_count
+                else self.now
             )
             await self.plugin.initialize()
             try:
                 await asyncio.wait_for(delivered.wait(), timeout=2)
                 self.assertEqual(self.context.send_message.await_count, 2)
-                self.assertIn("第 2/24 次", self.context.send_message.await_args.args[1].chain[0].text)
+                self.assertIn(
+                    "第 2/24 次", self.context.send_message.await_args.args[1].chain[0].text
+                )
                 log.assert_called_once()
             finally:
                 await self.plugin.terminate()
@@ -188,6 +192,34 @@ class SubscriptionTests(unittest.IsolatedAsyncioTestCase):
         await self.command("sub", "alice")
         await self.plugin._run_auto_check()
         self.service._adapter.fetch_user_events.assert_awaited_once_with("bob")
+
+    async def test_missing_platform_is_reported_and_next_round_still_runs(self):
+        await self.start()
+        self.context.send_message.side_effect = [False, True]
+        with patch.object(main.logger, "warning") as log:
+            for minutes in (30, 60):
+                due, _ = await self.service.claim_subscriptions(
+                    self.now + timedelta(minutes=minutes)
+                )
+                for (scope, origin), accounts in due.items():
+                    await self.plugin._send_subscription(scope, origin, accounts)
+            log.assert_called_once()
+            self.assertIn("未找到匹配的消息平台", log.call_args.args[0])
+        self.assertEqual(self.context.send_message.await_count, 2)
+
+    async def test_workers_start_once_on_activation_and_stop_on_unload(self):
+        plugin = self.make_plugin(auto_check_enabled=True)
+        self.assertIsNone(plugin._task)
+        self.assertIsNone(plugin._subscription_task)
+        await plugin.initialize()
+        workers = (plugin._task, plugin._subscription_task)
+        try:
+            await plugin.initialize()
+            self.assertEqual(workers, (plugin._task, plugin._subscription_task))
+            self.assertTrue(all(not worker.done() for worker in workers))
+        finally:
+            await plugin.terminate()
+        self.assertTrue(all(worker.done() for worker in workers))
 
     async def test_concurrent_updates_preserve_subscriptions(self):
         await asyncio.gather(

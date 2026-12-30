@@ -23,8 +23,7 @@ def _default_conclusion_sentences() -> dict[str, dict[str, str]]:
     for status, pool in ROTATING_CONCLUSIONS.items():
         entries = {"default": pool[0]}
         entries.update(
-            (f"sentence_{index:02d}", sentence)
-            for index, sentence in enumerate(pool[1:], start=2)
+            (f"sentence_{index:02d}", sentence) for index, sentence in enumerate(pool[1:], start=2)
         )
         result[status] = entries
     return result
@@ -33,8 +32,7 @@ def _default_conclusion_sentences() -> dict[str, dict[str, str]]:
 def _normalize_conclusion_sentence(value: str) -> str:
     """Keep custom conclusion text on one printable line."""
     text = "".join(
-        " " if char.isspace() or unicodedata.category(char) == "Cc" else char
-        for char in value
+        " " if char.isspace() or unicodedata.category(char) == "Cc" else char for char in value
     )
     return " ".join(text.split())
 
@@ -57,6 +55,7 @@ def _as_conclusion_entries(value: Any, status: str) -> dict[str, str]:
         entries[normalized_key] = sentence
         seen.add(sentence)
     return entries
+
 
 _TRUE_LITERALS = {"1", "true", "yes", "y", "on", "是", "开启", "启用"}
 _FALSE_LITERALS = {"0", "false", "no", "n", "off", "否", "关闭", "禁用"}
@@ -167,22 +166,26 @@ class PluginConfig:
         values = data or {}
         events = _as_string_tuple(values.get("code_event_types")) or DEFAULT_CODE_EVENT_TYPES
         conclusion_sentences = {
-            status: _as_conclusion_entries(
-                values.get(f"conclusion_{status}_sentences"), status
-            )
+            status: _as_conclusion_entries(values.get(f"conclusion_{status}_sentences"), status)
             for status in DEFAULT_CONCLUSIONS
         }
         return cls(
             window_hours=_as_int(values.get("window_hours"), 24, minimum=1),
             cache_ttl_seconds=_as_int(values.get("cache_ttl_seconds"), 300, minimum=0),
             request_cooldown_seconds=_as_int(values.get("request_cooldown_seconds"), 15, minimum=0),
-            request_timeout_seconds=_as_float(values.get("request_timeout_seconds"), 10.0, minimum=1.0),
+            request_timeout_seconds=_as_float(
+                values.get("request_timeout_seconds"), 10.0, minimum=1.0
+            ),
             max_retries=_as_int(values.get("max_retries"), 2, minimum=0),
             code_event_types=events,
             auto_check_enabled=_as_bool(values.get("auto_check_enabled"), False),
-            auto_check_interval_seconds=_as_int(values.get("auto_check_interval_seconds"), 3600, minimum=60),
+            auto_check_interval_seconds=_as_int(
+                values.get("auto_check_interval_seconds"), 3600, minimum=60
+            ),
             announce_only_on_change=_as_bool(values.get("announce_only_on_change"), True),
-            min_announce_interval_seconds=_as_int(values.get("min_announce_interval_seconds"), 3600, minimum=0),
+            min_announce_interval_seconds=_as_int(
+                values.get("min_announce_interval_seconds"), 3600, minimum=0
+            ),
             github_token=_as_masked_token(values.get("github_token")),
             allow_self_bind=_as_bool(values.get("allow_self_bind"), True),
             allow_public_query=_as_bool(values.get("allow_public_query"), True),

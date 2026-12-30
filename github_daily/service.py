@@ -6,10 +6,11 @@ import asyncio
 import hashlib
 import re
 import unicodedata
+from collections.abc import Awaitable, Callable, Iterable, Sequence
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from functools import wraps
-from typing import Any, Awaitable, Callable, Iterable, Sequence
+from typing import Any
 from weakref import WeakValueDictionary
 
 from astrbot.api import logger
@@ -155,8 +156,12 @@ class ContributionService:
         self._loader = loader
         self._saver = saver
         self._data_lock = asyncio.Lock()
-        self._adapter = GitHubAdapter(config.github_token, config.request_timeout_seconds, config.max_retries)
-        self._cache: ActivityCache = ActivityCache(config.cache_ttl_seconds, config.request_cooldown_seconds)
+        self._adapter = GitHubAdapter(
+            config.github_token, config.request_timeout_seconds, config.max_retries
+        )
+        self._cache: ActivityCache = ActivityCache(
+            config.cache_ttl_seconds, config.request_cooldown_seconds
+        )
         self._languages = ActivityCache[str](config.cache_ttl_seconds, 0)
         self._language_locks: WeakValueDictionary[str, asyncio.Lock] = WeakValueDictionary()
         # The status-specific pools come from plugin settings. Each plugin reload
@@ -198,7 +203,8 @@ class ContributionService:
         if existing is None and len(accounts) >= self.config.max_accounts_per_scope:
             raise InvalidAccountError("该群绑定账户已达上限")
         cleaned_name = "".join(
-            char for char in (display_name or "").strip()
+            char
+            for char in (display_name or "").strip()
             if not unicodedata.category(char).startswith("C")
         )[:64]
         account = WatchedAccount(
@@ -264,7 +270,9 @@ class ContributionService:
             if not selected:
                 selected = [a for a in accounts if a.label == target]
             if not selected:
-                raise AccountNotFoundError("只能订阅本群已绑定的 GitHub 账户，请先用 /ghw list 查看。")
+                raise AccountNotFoundError(
+                    "只能订阅本群已绑定的 GitHub 账户，请先用 /ghw list 查看。"
+                )
             if len(selected) > 1:
                 raise InvalidAccountError("昵称重复，请指定 GitHub 用户名。")
 
@@ -383,7 +391,9 @@ class ContributionService:
         activities = sorted(activities, key=lambda item: item.created_at, reverse=True)
         if not stale:
             limit = max(1, detail_limit)
-            activities = await self._resolve_push_commit_counts(activities[:limit]) + activities[limit:]
+            activities = (
+                await self._resolve_push_commit_counts(activities[:limit]) + activities[limit:]
+            )
             self._cache.update(normalized.lower(), activities)
         return activities, stale
 
@@ -425,9 +435,14 @@ class ContributionService:
     ) -> None:
         """Fill missing counts on the visible page, with a bounded compare budget."""
         missing = [
-            event for group in selected for event in group
-            if event.event_type == "PushEvent" and event.commit_count is None
-            and event.before and event.head and set(event.before) != {"0"}
+            event
+            for group in selected
+            for event in group
+            if event.event_type == "PushEvent"
+            and event.commit_count is None
+            and event.before
+            and event.head
+            and set(event.before) != {"0"}
         ][:REPOS_PER_PAGE]
         if not missing or self._budget_is_spent():
             return
@@ -436,7 +451,9 @@ class ContributionService:
         for group in selected:
             group[:] = [updates.get(event, event) for event in group]
         if self._cache.get(username.lower()) is activities:
-            self._cache.update(username.lower(), [updates.get(event, event) for event in activities])
+            self._cache.update(
+                username.lower(), [updates.get(event, event) for event in activities]
+            )
 
     @staticmethod
     def _submission_counts(group: list[GitHubActivity]) -> str:
@@ -461,7 +478,7 @@ class ContributionService:
         if not 1 <= page <= pages:
             raise ValueError(f"页码应在 1 到 {pages} 之间")
         start = (page - 1) * REPOS_PER_PAGE
-        selected = list(groups.values())[start:start + REPOS_PER_PAGE]
+        selected = list(groups.values())[start : start + REPOS_PER_PAGE]
         lines = [f"{label} (@{username}) 最近 {hours} 小时的公开仓库贡献"]
         if not groups:
             lines.append("未发现公开推送或新发起的 PR。")
@@ -493,7 +510,12 @@ class ContributionService:
             raise AccountNotFoundError(f"未配置 GitHub 账户：{username}")
         activities, stale = await self._get_events(account.username)
         now = datetime.now(timezone.utc)
-        summary = summarize_activities(activities, window_hours=self.config.window_hours, code_event_types=self.config.code_event_types, now=now)
+        summary = summarize_activities(
+            activities,
+            window_hours=self.config.window_hours,
+            code_event_types=self.config.code_event_types,
+            now=now,
+        )
         is_coding, status = classify_summary(summary)
         groups = submitted_repositories(activities, self.config.window_hours, now)
         latest = next(iter(groups.values()), None)
@@ -506,8 +528,15 @@ class ContributionService:
         if repository and any(needs_language(text) for text in sentences):
             language = await self._repository_language(repository, stale)
         result = AccountCheckResult(
-            account, now, self.config.window_hours, summary, is_coding, status,
-            stale=stale, submission_repository=repository, primary_language=language,
+            account,
+            now,
+            self.config.window_hours,
+            summary,
+            is_coding,
+            status,
+            stale=stale,
+            submission_repository=repository,
+            primary_language=language,
         )
         await self._save_result(scope, result)
         return result
@@ -565,9 +594,13 @@ class ContributionService:
                 continue
             is_coding, status = classify_summary(summary)
             contributions.append(
-                AccountCheckResult(account, now, self.config.window_hours, summary, is_coding, status, stale=stale),
+                AccountCheckResult(
+                    account, now, self.config.window_hours, summary, is_coding, status, stale=stale
+                ),
             )
-        contributions.sort(key=lambda item: (item.summary.code_count, item.summary.total_count), reverse=True)
+        contributions.sort(
+            key=lambda item: (item.summary.code_count, item.summary.total_count), reverse=True
+        )
         return RepoContributionReport(
             repository=ref,
             checked_at=now,
@@ -585,7 +618,9 @@ class ContributionService:
         scopes[scope] = {"umo": umo, "group_id": group_id}
         await self._saver(data)
 
-    async def auto_check_targets(self, is_group_allowed: Callable[[str], bool]) -> list[tuple[str, str]]:
+    async def auto_check_targets(
+        self, is_group_allowed: Callable[[str], bool]
+    ) -> list[tuple[str, str]]:
         """Return ``(scope, umo)`` pairs eligible for scheduled announcements."""
         data = await self._loader()
         scopes = data.get("_scopes", {})
@@ -616,15 +651,17 @@ class ContributionService:
         previous = WatchState.from_dict(raw_previous) if isinstance(raw_previous, dict) else None
         fingerprint = self._fingerprint(result)
         changed = previous is None or previous.fingerprint != fingerprint
-        within_interval = previous is not None and previous.announced_at is not None and (
-            (result.checked_at - previous.announced_at).total_seconds()
-            < self.config.min_announce_interval_seconds
+        within_interval = (
+            previous is not None
+            and previous.announced_at is not None
+            and (
+                (result.checked_at - previous.announced_at).total_seconds()
+                < self.config.min_announce_interval_seconds
+            )
         )
         if previous is None:
             announce = True
-        elif self.config.announce_only_on_change and not changed:
-            announce = False
-        elif within_interval:
+        elif within_interval or (self.config.announce_only_on_change and not changed):
             announce = False
         else:
             announce = True
@@ -779,8 +816,12 @@ class ContributionService:
     @staticmethod
     def _fingerprint(result: AccountCheckResult) -> str:
         """Hash the parts of a result that make an announcement worthwhile."""
-        latest_id = result.summary.latest_activity.event_id if result.summary.latest_activity else ""
-        source = f"{result.status}:{result.summary.total_count}:{result.summary.code_count}:{latest_id}"
+        latest_id = (
+            result.summary.latest_activity.event_id if result.summary.latest_activity else ""
+        )
+        source = (
+            f"{result.status}:{result.summary.total_count}:{result.summary.code_count}:{latest_id}"
+        )
         return hashlib.sha256(source.encode()).hexdigest()
 
     @_serialized_write
@@ -856,7 +897,9 @@ class ContributionService:
             "数据来源：GitHub 公开 Events API（仅公开事件，最多可回溯约 90 天）",
         ]
         if stale:
-            header.append("注意：本次使用本地缓存（GitHub 暂时不可用或额度已用尽），内容可能不是最新。")
+            header.append(
+                "注意：本次使用本地缓存（GitHub 暂时不可用或额度已用尽），内容可能不是最新。"
+            )
         quota = self.format_quota()
         if quota:
             header.append(quota)
@@ -892,7 +935,9 @@ class ContributionService:
             ref_type = str(activity.ref_type or "")
             if not ref_type and activity.event_type == "PushEvent":
                 ref_type = "branch"  # Results persisted by older versions.
-            lines.append(f"{DETAIL_REF_TYPE_LABELS.get(ref_type, '引用')}：{self._short_ref(activity.ref)}")
+            lines.append(
+                f"{DETAIL_REF_TYPE_LABELS.get(ref_type, '引用')}：{self._short_ref(activity.ref)}"
+            )
         if activity.event_type == "PushEvent":
             count = str(activity.commit_count) if activity.commit_count is not None else "未知"
             lines.append(f"提交数：{count}")
@@ -934,7 +979,7 @@ class ContributionService:
         text = str(value or "").strip()
         for prefix in ("refs/heads/", "refs/tags/"):
             if text.startswith(prefix):
-                return text[len(prefix):]
+                return text[len(prefix) :]
         return text
 
     @staticmethod
@@ -984,6 +1029,8 @@ class ContributionService:
         if report.failures:
             lines.append(f"- 查询失败：{'；'.join(report.failures)}")
         if any(item.stale for item in report.contributions):
-            lines.append("- 注意：部分数据来自本地缓存（GitHub 暂时不可用或额度已用尽），可能不是最新。")
+            lines.append(
+                "- 注意：部分数据来自本地缓存（GitHub 暂时不可用或额度已用尽），可能不是最新。"
+            )
         lines.append(f"共 {report.member_count} 位绑定成员，{len(report.contributions)} 位有贡献。")
         return "\n".join(lines)

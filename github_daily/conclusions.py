@@ -165,7 +165,8 @@ class ConclusionPicker:
         caller never ends up without a sentence to print.
         """
         pool = tuple(
-            sentence for sentence in self._pools.get(status, ())
+            sentence
+            for sentence in self._pools.get(status, ())
             if _can_render(sentence, has_repository, has_language)
         )
         if not pool:
