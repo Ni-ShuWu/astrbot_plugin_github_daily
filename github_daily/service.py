@@ -349,7 +349,7 @@ class ContributionService:
         if not groups:
             lines.append("未发现公开推送或新发起的 PR。")
         else:
-            lines.append(f"共 {len(groups)} 个仓库，按最近提交排序（第 {page}/{pages} 页）")
+            lines.append(f"共 {len(groups)} 个仓库，按最近活动排序（第 {page}/{pages} 页）")
 
         languages = [
             await self._repository_language(group[0].repository, stale) for group in selected
@@ -361,7 +361,7 @@ class ContributionService:
             lines.append(
                 f"- {latest.repository}（主语言 {language or '未知'}）\n"
                 f"  {self._submission_counts(group)}\n"
-                f"  最近提交 {self._format_local(latest.created_at)}"
+                f"  最近活动 {self._format_local(latest.created_at)}"
             )
         if page < pages:
             lines.append(f"下一页：/ghw repos {username} {page + 1}")

@@ -70,6 +70,16 @@ class UserRepoTests(unittest.IsolatedAsyncioTestCase):
         service._adapter.fetch_push_commit_count.assert_awaited_once()
         self.assertEqual(service._adapter.fetch_repository_language.await_count, 2)
 
+    async def test_pr_only_report_labels_creation_time_as_latest_activity(self):
+        opened = event(10, kind="PullRequestEvent", action="opened")
+        service = service_for([opened])
+        report = await service.build_user_repos("tester", "小明")
+
+        self.assertIn("按最近活动排序", report)
+        self.assertIn("推送 0 次，发起 PR 1 次", report)
+        self.assertIn(f"最近活动 {service._format_local(opened.created_at)}", report)
+        self.assertNotIn("最近提交", report)
+
     async def test_partial_counts_and_unavailable_language(self):
         service = service_for([event(1, commit_count=2), event(2), event(3, "Org/Two")])
         service._adapter.fetch_repository_language.return_value = None
